@@ -3,6 +3,7 @@ use leptos::task::spawn_local;
 use leptos_router::components::A;
 
 use crate::components::admin_case_team::CaseTeam;
+use crate::components::case_ai_summary::CaseAiSummaryCards;
 use crate::components::case_contacts::CaseContactsPanel;
 use crate::components::case_plan::CasePlanCard;
 use crate::components::case_questionnaires::intake_status;
@@ -68,6 +69,8 @@ pub fn CaseOverview(
     let contacts = RwSignal::new(Vec::<CaseContact>::new());
     let contacts_error = RwSignal::new(String::new());
     let managing_people = RwSignal::new(false);
+    // Bumped when an approved AI proposal adds an action to the case plan.
+    let plan_refresh = RwSignal::new(0u32);
 
     {
         let case_id = case_id.clone();
@@ -547,7 +550,15 @@ pub fn CaseOverview(
         <div class="grid items-start gap-6 xl:grid-cols-[minmax(0,1fr)_20rem]">
             <div class="min-w-0 space-y-6">
                 {needs_you}
-                {show_plan.then(|| view! { <CasePlanCard case_id=case_sv.get_value() can_edit=can_edit_plan can_note=can_note_plan /> })}
+                {show_plan.then(|| view! { <CasePlanCard case_id=case_sv.get_value() can_edit=can_edit_plan can_note=can_note_plan refresh=plan_refresh /> })}
+                // Only for people who can read the intake and case details the
+                // summary draws on.
+                {(show_plan && show_case_info).then(|| view! {
+                    <CaseAiSummaryCards
+                        case_id=case_sv.get_value()
+                        on_plan_changed=Callback::new(move |_| plan_refresh.update(|n| *n += 1))
+                    />
+                })}
                 <Show when=move || managing_people.get()>
                     <CaseContactsPanel case_id=case_sv.get_value() can_edit=can_edit_people />
                 </Show>
