@@ -6,6 +6,8 @@
 //! Axum state handle to thread a pool through).
 
 pub mod admin_requests;
+pub mod ai_case;
+pub mod ai_inputs;
 pub mod audit;
 pub mod bulk_properties;
 pub mod capabilities;
