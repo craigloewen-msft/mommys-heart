@@ -195,15 +195,19 @@ pub fn CaseHomePage() -> impl IntoView {
     // case mutation triggers.
     let open_folder = RwSignal::new(String::new());
     // Kept here so the open tab survives CaseDetail remounting on reload.
+    let linked_tab = linked.read_untracked().get("tab");
     let tab = RwSignal::new(
-        linked
-            .read_untracked()
-            .get("tab")
-            .and_then(|slug| CaseTab::from_slug(&slug))
+        linked_tab
+            .as_deref()
+            .and_then(CaseTab::from_slug)
             .unwrap_or(CaseTab::Overview),
     );
     if let Some(folder) = tab.get_untracked().folder() {
         open_folder.set(folder.to_string());
+    }
+    // An old Client communications link opens Documents at that tab's folder.
+    if linked_tab.as_deref() == Some("client-communications") {
+        open_folder.set("Client Emails and Text Messages".to_string());
     }
 
     // The fetched window of case summaries plus the total match count. `query`
@@ -1003,6 +1007,11 @@ pub fn CaseDetail(
                         .into_iter()
                         .map(|p| {
                             let value = p.value.clone();
+                            // A long answer (pasted notes, a summary) reads as a
+                            // paragraph under its name, with its own line breaks
+                            // kept. Beside the name it would squeeze the name into
+                            // a one-letter column and right-align every line.
+                            let long = is_long_property_value(&value);
                             // A long property name is free text, so it must be
                             // able to wrap mid-token; otherwise it sets the row's
                             // intrinsic width and stretches the whole page.
@@ -1015,14 +1024,22 @@ pub fn CaseDetail(
                                     .into_any()
                             } else {
                                 view! {
-                                    <span class="min-w-0 wrap-anywhere text-slate-200 sm:text-right">
+                                    <span class=if long {
+                                        "min-w-0 wrap-anywhere whitespace-pre-wrap text-slate-200"
+                                    } else {
+                                        "min-w-0 wrap-anywhere whitespace-pre-wrap text-slate-200 sm:max-w-[60%] sm:text-right"
+                                    }>
                                         {value}
                                     </span>
                                 }
                                     .into_any()
                             };
                             view! {
-                                <div class="flex flex-col gap-1 border-b border-slate-800 py-1.5 text-sm sm:flex-row sm:items-baseline sm:justify-between sm:gap-4">
+                                <div class=if long {
+                                    "flex flex-col gap-1 border-b border-slate-800 py-1.5 text-sm"
+                                } else {
+                                    "flex flex-col gap-1 border-b border-slate-800 py-1.5 text-sm sm:flex-row sm:items-baseline sm:justify-between sm:gap-4"
+                                }>
                                     <span class="min-w-0 wrap-anywhere text-slate-400 sm:flex-1">{p.key}</span>
                                     {shown}
                                 </div>
@@ -2235,14 +2252,6 @@ pub fn CaseDetail(
                 tab_note("Closing work isn't tracked here yet. Closing documents are below.")
                     .into_any()
             }
-            CaseTab::ClientCommunications => view! {
-                <p class="px-1 text-sm text-slate-400">
-                    "Messages with the client happen in "
-                    <A href="/inbox" attr:class="text-primary-300 hover:text-primary-200">"Case Chat"</A>
-                    ". Saved emails and texts are below."
-                </p>
-            }
-            .into_any(),
             _ => ().into_any(),
         }
         };
@@ -2318,4 +2327,11 @@ pub fn CaseDetail(
             </div>
         </div>
     }
+}
+
+/// Whether a case property's value is long enough to show under its name
+/// rather than beside it: several lines, or more than fits on one.
+fn is_long_property_value(value: &str) -> bool {
+    let value = value.trim();
+    value.contains('\n') || value.chars().count() > 80
 }
