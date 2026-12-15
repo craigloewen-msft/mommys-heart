@@ -35,6 +35,7 @@ pub mod components {
     pub mod design;
     pub mod email_failures;
     pub mod guard;
+    pub mod guided_intake;
     pub mod layout;
     pub mod legal_memos;
     pub mod loading;
@@ -43,6 +44,7 @@ pub mod components {
     pub mod profile_link;
     pub mod property_filters;
     pub mod property_rows;
+    pub mod questionnaire_draft;
     pub mod volunteer_details;
     pub mod volunteer_hours;
     pub mod volunteer_resume;
