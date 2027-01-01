@@ -152,6 +152,16 @@ fn normalize_filters(mut filters: ContactMailFilters) -> ContactMailFilters {
     filters
 }
 
+#[cfg(feature = "ssr")]
+fn clean_selection(selection: ContactMailSelection) -> ContactMailSelection {
+    ContactMailSelection {
+        all_matching: selection.all_matching,
+        filters: normalize_filters(selection.filters),
+        contact_ids: clean_ids(selection.contact_ids),
+        excluded_contact_ids: clean_ids(selection.excluded_contact_ids),
+    }
+}
+
 #[server(prefix = "/api", input = leptos::server_fn::codec::Json)]
 pub async fn list_contact_mail_candidates(
     filters: ContactMailFilters,
@@ -215,6 +225,30 @@ pub async fn preview_blocked_recipients(
         .collect())
 }
 
+/// One selected contact whose address would make the email service refuse the send.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct InvalidRecipient {
+    pub contact_id: String,
+    pub name: String,
+    /// The address with hidden characters spelled out.
+    pub email: String,
+    /// The linked account that owns the address, or empty when the contact does.
+    pub account_id: String,
+}
+
+/// Selected contacts with a malformed address. Nothing can be sent until this is empty.
+#[server(prefix = "/api", input = leptos::server_fn::codec::Json)]
+pub async fn list_invalid_recipients(
+    selection: ContactMailSelection,
+) -> Result<Vec<InvalidRecipient>, ServerFnError> {
+    let user = crate::server::permissions::require_user().await?;
+    crate::server::permissions::require_operations_admin(&user)?;
+    crate::server::permissions::require_information_management_access(&user)?;
+    crate::server::db::contact_mail::invalid_recipients(&clean_selection(selection))
+        .await
+        .map_err(ServerFnError::new)
+}
+
 #[server(prefix = "/api", input = leptos::server_fn::codec::Json)]
 pub async fn start_contact_mail_task(
     selection: ContactMailSelection,
@@ -266,12 +300,7 @@ pub async fn start_contact_mail_task(
         )));
     }
 
-    let selection = ContactMailSelection {
-        all_matching: selection.all_matching,
-        filters: normalize_filters(selection.filters),
-        contact_ids: clean_ids(selection.contact_ids),
-        excluded_contact_ids: clean_ids(selection.excluded_contact_ids),
-    };
+    let selection = clean_selection(selection);
     crate::server::contact_mail::start(
         &selection,
         &subject,

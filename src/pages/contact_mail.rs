@@ -10,11 +10,11 @@ use crate::components::layout::Layout;
 use crate::components::property_filters::PropertyFilterBar;
 use crate::server_fns::contact_directory::{list_contact_categories, ContactCategory};
 use crate::server_fns::contact_mail::{
-    cancel_contact_mail_task, list_contact_mail_candidates, load_contact_mail_task,
-    preview_blocked_recipients, start_contact_mail_task, BlockedRecipient, ContactMailCandidate,
-    ContactMailFilters, ContactMailImage, ContactMailSelection, ContactMailTask,
-    MAIL_RECIPIENTS_PER_EMAIL, MAIL_SEND_INTERVAL_SECS, MAX_MAIL_BODY, MAX_MAIL_IMAGES,
-    MAX_MAIL_IMAGE_BYTES, MAX_MAIL_SUBJECT,
+    cancel_contact_mail_task, list_contact_mail_candidates, list_invalid_recipients,
+    load_contact_mail_task, preview_blocked_recipients, start_contact_mail_task, BlockedRecipient,
+    ContactMailCandidate, ContactMailFilters, ContactMailImage, ContactMailSelection,
+    ContactMailTask, InvalidRecipient, MAIL_RECIPIENTS_PER_EMAIL, MAIL_SEND_INTERVAL_SECS,
+    MAX_MAIL_BODY, MAX_MAIL_IMAGES, MAX_MAIL_IMAGE_BYTES, MAX_MAIL_SUBJECT,
 };
 use crate::server_fns::contacts::ContactType;
 use crate::server_fns::err_text;
@@ -77,6 +77,7 @@ fn ContactMailWorkspace() -> impl IntoView {
     let image_busy = RwSignal::new(false);
     let image_error = RwSignal::new(String::new());
     let blocked_recipients = RwSignal::new(Vec::<BlockedRecipient>::new());
+    let invalid_recipients = RwSignal::new(Vec::<InvalidRecipient>::new());
 
     let active = Signal::derive(move || task.get().is_some_and(|task| task.status.is_active()));
     let selected_count = Signal::derive(move || {
@@ -270,6 +271,21 @@ fn ContactMailWorkspace() -> impl IntoView {
         error.set(String::new());
         notice.set(String::new());
         spawn_local(async move {
+            match list_invalid_recipients(selection.clone()).await {
+                Ok(invalid) => {
+                    let found = !invalid.is_empty();
+                    invalid_recipients.set(invalid);
+                    if found {
+                        busy.set(false);
+                        return;
+                    }
+                }
+                Err(server_error) => {
+                    error.set(err_text(server_error));
+                    busy.set(false);
+                    return;
+                }
+            }
             // Re-check server-side: a contact may have been flagged since this
             // page listed them, so the visible selection can be stale.
             let blocked = match preview_blocked_recipients(selection.clone()).await {
@@ -457,7 +473,7 @@ fn ContactMailWorkspace() -> impl IntoView {
                         "Choose eligible Contacts, write one message, and send it in hidden-recipient batches."
                     </p>
                     <p class="mt-1 text-xs text-slate-500">
-                        "Archived contacts, do-not-contact entries, invalid addresses, and duplicate addresses are excluded."
+                        "Archived contacts, do-not-contact entries, duplicate addresses, and contacts with no email address are excluded. If a selected address isn\u{2019}t valid, nothing is sent until you correct it or leave it out."
                     </p>
                 </div>
                 <A href="/contacts" attr:class="rounded-full border border-slate-700 px-3 py-2 text-sm text-slate-300 hover:bg-slate-800">
@@ -693,8 +709,59 @@ fn ContactMailWorkspace() -> impl IntoView {
                         class="mt-4 rounded-full bg-primary-500 px-5 py-2.5 text-sm font-semibold text-white hover:bg-primary-600 disabled:cursor-not-allowed disabled:opacity-50">
                         {move || if busy.get() { "Starting…" } else { "Start mail task" }}
                     </button>
+                    <Show when=move || !invalid_recipients.get().is_empty()>
+                        <InvalidRecipients recipients=invalid_recipients />
+                    </Show>
                 </section>
             </fieldset>
+        </div>
+    }
+}
+
+/// Why a send was refused: each malformed address, with a link to where it is fixed.
+#[component]
+fn InvalidRecipients(recipients: RwSignal<Vec<InvalidRecipient>>) -> impl IntoView {
+    let title = move || match recipients.get().len() {
+        1 => {
+            "Nothing was sent. 1 contact has an email address that isn\u{2019}t valid.".to_string()
+        }
+        n => {
+            format!("Nothing was sent. {n} contacts have an email address that isn\u{2019}t valid.")
+        }
+    };
+    let rows = move || {
+        recipients
+            .get()
+            .into_iter()
+            .map(|entry| {
+                // A linked account owns the address, so it can't be edited on the contact.
+                let (href, link, note) = if entry.account_id.is_empty() {
+                    (format!("/contacts/{}", entry.contact_id), "Open contact", "")
+                } else {
+                    (
+                        format!("/admin/users/{}", entry.account_id),
+                        "Open account",
+                        " (sign-in email, changed by a site admin)",
+                    )
+                };
+                view! {
+                    <li class="break-words text-sm text-rose-200">
+                        <span class="font-medium">{entry.name}</span> ": "
+                        <code class="whitespace-pre-wrap rounded bg-slate-950 px-1 py-0.5">{entry.email}</code>
+                        {note} " "
+                        <a href=href target="_blank" rel="noopener" class="font-medium text-primary-400 underline hover:text-primary-300">{link}</a>
+                    </li>
+                }
+            })
+            .collect_view()
+    };
+    view! {
+        <div role="alert" class="mt-4 rounded-lg border border-rose-500/40 bg-rose-500/10 p-3">
+            <p class="text-sm font-semibold text-rose-300">{title}</p>
+            <ul class="mt-2 max-h-64 space-y-1.5 overflow-y-auto">{rows}</ul>
+            <p class="mt-2 text-sm text-rose-200">
+                "Correct the address or untick the contact, then start again."
+            </p>
         </div>
     }
 }
