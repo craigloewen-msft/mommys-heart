@@ -19,17 +19,20 @@ pub mod components {
     pub mod admin_requests;
     pub mod admin_user_card;
     pub mod admin_volunteers;
+    pub mod ai_case;
     pub mod autosave;
+    pub mod case_closing;
     pub mod case_contacts;
+    pub mod case_needs_you;
     pub mod case_number;
     pub mod case_overview;
-    pub mod case_team_card;
     pub mod case_plan;
     pub mod case_questionnaires;
     pub mod case_tabs;
     pub mod category_picker;
     pub mod change_log;
     pub mod chart;
+    pub mod client_uploads;
     pub mod closing_notes;
     pub mod contact_cases;
     pub mod contact_form;
@@ -37,6 +40,7 @@ pub mod components {
     pub mod design;
     pub mod email_failures;
     pub mod guard;
+    pub mod guided_intake;
     pub mod layout;
     pub mod legal_memos;
     pub mod loading;
@@ -45,6 +49,8 @@ pub mod components {
     pub mod profile_link;
     pub mod property_filters;
     pub mod property_rows;
+    pub mod questionnaire_draft;
+    pub mod service_agreement;
     pub mod volunteer_details;
     pub mod volunteer_hours;
     pub mod volunteer_resume;
@@ -52,11 +58,13 @@ pub mod components {
 
 pub mod pages {
     pub mod admin;
+    pub mod ai_case;
     pub mod bulk_properties;
     pub mod case_intake;
     pub mod case_notes;
     pub mod case_signup;
     pub mod cases;
+    pub mod close_case;
     pub mod closing_note;
     pub mod contact_categories;
     pub mod contact_mail;

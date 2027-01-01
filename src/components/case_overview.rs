@@ -2,20 +2,30 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use leptos_router::components::A;
 
+use crate::components::admin_case_team::CaseTeam;
+use crate::components::ai_case::{AiNeedsYouItem, AiOverview, AiPlanCard, AiSummaryCard};
 use crate::components::case_contacts::CaseContactsPanel;
-use crate::components::case_plan::CasePlanCard;
-use crate::components::case_team_card::CaseTeamCard;
-use crate::components::case_questionnaires::intake_status;
-use crate::helpers::client_card::{ClientCard, PersonOnFile, SignupOnFile};
-use crate::helpers::format::initials;
-use crate::helpers::visibility::Visibility;
-use crate::server_fns::case_contacts::{
-    case_client_signup, list_case_contacts, CaseContact, CaseContactRole, ClientSignup,
+use crate::components::case_needs_you::{
+    tasks_for, Due, SharedPlan, YourTasks, TILE, TILE_BUTTON, TILE_ICON, TILE_TEXT, TILE_TITLE,
 };
+use crate::components::case_plan::CasePlanCard;
+use crate::components::case_questionnaires::intake_status;
+use crate::components::design::{icon, Icon, BTN, BTN_PRIMARY};
+use crate::helpers::format::{
+    access_label, badge_pill, initials, is_long_answer, reflow_pasted_text,
+};
+pub(crate) use crate::helpers::format::month_day;
+use crate::helpers::visibility::Visibility;
+use crate::server_fns::case_contacts::{list_case_contacts, CaseContact, CaseContactRole};
 use crate::server_fns::case_notes::{
     list_case_notes, CaseNoteListFilters, CaseNoteListItem, CaseNoteState,
 };
 use crate::server_fns::case_properties::CaseProperty;
+use crate::server_fns::closing_notes::{list_closing_notes, ClosingNoteSummary, NoteState};
+use crate::server_fns::legal_memos::{list_legal_memos, LegalMemoSummary, MemoStatus};
+use crate::server_fns::case_team::load_case_team;
+use crate::server_fns::cases::list_case_team;
+use crate::server_fns::users::AccountRole;
 use crate::server_fns::err_text;
 use crate::state::AppState;
 
@@ -26,6 +36,26 @@ const CARD_HEAD: &str =
 const SMALL_BUTTON: &str = "rounded-full border border-slate-700 bg-slate-900 px-3 py-1 text-sm font-semibold text-slate-200 hover:bg-slate-950";
 const LINK: &str = "text-sm font-semibold text-primary-300 underline-offset-2 hover:underline";
 const RECENT_LIMIT: usize = 4;
+const MAX_TILES: usize = 3;
+const DRAFT_PAGE: i64 = 100;
+
+#[derive(Clone, PartialEq)]
+struct DraftItem {
+    href: String,
+    line: String,
+    title: String,
+    text: &'static str,
+    at: String,
+}
+
+/// One row of the Overview's team card; `role` is only known to admins.
+#[derive(Clone)]
+struct TeamRow {
+    user_id: String,
+    name: String,
+    capabilities: Vec<crate::server_fns::capabilities::CaseCapability>,
+    role: Option<AccountRole>,
+}
 
 #[component]
 pub fn CaseOverview(
@@ -35,17 +65,15 @@ pub fn CaseOverview(
     show_intake: bool,
     show_case_info: bool,
     show_people: bool,
-    /// Show the case team here, for viewers who can't open the Intake tab
-    /// where it normally is.
     show_team: bool,
     can_edit_people: bool,
     show_plan: bool,
+    show_legal_drafts: bool,
     can_edit_plan: bool,
     can_note_plan: bool,
+    accepts_changes: bool,
     on_open_intake: Callback<()>,
     on_open_notes: Callback<()>,
-    /// Open a folder of the case's documents (a path like `Intake/Service Agreement`).
-    on_open_folder: Callback<String>,
 ) -> impl IntoView {
     let state = expect_context::<AppState>();
     let viewer_id = StoredValue::new(
@@ -62,22 +90,51 @@ pub fn CaseOverview(
     let contacts = RwSignal::new(Vec::<CaseContact>::new());
     let contacts_error = RwSignal::new(String::new());
     let managing_people = RwSignal::new(false);
+    let ai = show_plan.then(|| AiOverview::new(case_id.clone()));
+    let plan = show_plan.then(|| SharedPlan::new(case_id.clone()));
+    let my_tasks = Memo::new(move |_| {
+        plan.filter(|_| accepts_changes)
+            .map(|plan| plan.actions.with(|a| tasks_for(a, &viewer_id.get_value())))
+            .unwrap_or_default()
+    });
+    let memo_drafts = RwSignal::new(Vec::<LegalMemoSummary>::new());
+    let closing_drafts = RwSignal::new(Vec::<ClosingNoteSummary>::new());
+    let drafts_loading = RwSignal::new(show_legal_drafts);
+    let drafts_error = RwSignal::new(String::new());
+    if show_legal_drafts {
+        let case_id = case_id.clone();
+        spawn_local(async move {
+            match list_legal_memos(case_id.clone()).await {
+                Ok(found) => {
+                    let _ = memo_drafts.try_set(found);
+                }
+                Err(e) => {
+                    let _ = drafts_error.try_set(err_text(e));
+                }
+            }
+            match list_closing_notes(case_id).await {
+                Ok(found) => {
+                    let _ = closing_drafts.try_set(found.notes);
+                }
+                Err(e) => {
+                    let _ = drafts_error.try_set(err_text(e));
+                }
+            }
+            let _ = drafts_loading.try_set(false);
+        });
+    }
 
     {
         let case_id = case_id.clone();
         spawn_local(async move {
             let recent =
                 list_case_notes(case_id.clone(), CaseNoteListFilters::default(), 0, 20).await;
-            let draft_filter = CaseNoteListFilters {
-                state: Some(CaseNoteState::Draft),
-                ..CaseNoteListFilters::default()
-            };
-            let own_drafts = list_case_notes(case_id, draft_filter, 0, 100).await;
+            let own_drafts = own_note_drafts(case_id).await;
             let _ = notes_loading.try_set(false);
             match (recent, own_drafts) {
                 (Ok(recent), Ok(own_drafts)) => {
                     let _ = notes.try_set(recent.items);
-                    let _ = drafts.try_set(own_drafts.items);
+                    let _ = drafts.try_set(own_drafts);
                 }
                 (Err(e), _) | (_, Err(e)) => {
                     let _ = notes_error.try_set(err_text(e));
@@ -111,107 +168,368 @@ pub fn CaseOverview(
         });
     }
 
-    let signup = RwSignal::new(None::<ClientSignup>);
-    if show_people {
-        spawn_local(async move {
-            if let Ok(found) = case_client_signup(case_sv.get_value()).await {
-                let _ = signup.try_set(found);
-            }
+    let team = RwSignal::new(Vec::<TeamRow>::new());
+    let team_loading = RwSignal::new(show_team);
+    let team_error = RwSignal::new(String::new());
+    let team_reload = RwSignal::new(0u32);
+    // Reactive so the Edit button appears if the role loads after mount.
+    let can_edit_team = move || show_team && state.has_operations_admin_permissions();
+    let is_site_admin = untrack(|| state.is_site_admin());
+    let editing_team = RwSignal::new(false);
+    let team_notice = RwSignal::new(String::new());
+    let editor_reload = RwSignal::new(0u32);
+    if show_team {
+        Effect::new(move |_| {
+            let generation = team_reload.get();
+            // Admins read the editor's source so both views list the same people.
+            let full = can_edit_team();
+            spawn_local(async move {
+                let case_id = case_sv.get_value();
+                let result = if full {
+                    load_case_team(case_id).await.map(|members| {
+                        members
+                            .into_iter()
+                            .map(|m| TeamRow {
+                                name: m.full_name(),
+                                user_id: m.user_id,
+                                capabilities: m.capabilities,
+                                role: Some(m.role),
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                } else {
+                    list_case_team(case_id).await.map(|members| {
+                        members
+                            .into_iter()
+                            .map(|m| TeamRow {
+                                user_id: m.user_id,
+                                name: m.name,
+                                capabilities: m.capabilities,
+                                role: None,
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                };
+                if team_reload.try_get_untracked() != Some(generation) {
+                    return;
+                }
+                let _ = team_loading.try_set(false);
+                match result {
+                    Ok(members) => {
+                        let _ = team.try_set(members);
+                        let _ = team_error.try_set(String::new());
+                    }
+                    Err(e) => {
+                        let _ = team_error.try_set(err_text(e));
+                    }
+                }
+            });
         });
     }
+    let close_team_editor = Callback::new(move |saved: Option<String>| {
+        editing_team.set(false);
+        if let Some(message) = saved {
+            team_notice.set(message);
+            team_reload.update(|value| *value += 1);
+        }
+    });
+    let team_summary = move || {
+        if !show_team {
+            return ().into_any();
+        }
+        view! {
+            <section id="case-team" class=CARD aria-labelledby="team-heading">
+                <div class=CARD_HEAD>
+                    <h2 id="team-heading" class="text-[19px] font-semibold">"Case team"</h2>
+                    {move || can_edit_team().then(|| view! {
+                        <button
+                            type="button"
+                            class=format!("{SMALL_BUTTON} inline-flex items-center gap-1.5")
+                            aria-label="Edit case team"
+                            aria-expanded=move || editing_team.get().to_string()
+                            on:click=move |_| {
+                                team_notice.set(String::new());
+                                editing_team.update(|open| *open = !*open);
+                            }
+                        >
+                            {icon(Icon::Pencil, "h-3.5 w-3.5")}
+                            "Edit"
+                        </button>
+                    })}
+                </div>
+                <Show when=move || !team_notice.get().is_empty()>
+                    <p class="mt-3 text-sm text-emerald-300" role="status">{move || team_notice.get()}</p>
+                </Show>
+                {move || {
+                    if team_loading.get() {
+                        return view! { <p class="mt-3 text-sm text-slate-500">"Loading\u{2026}"</p> }.into_any();
+                    }
+                    if !team_error.get().is_empty() {
+                        return view! { <p class="mt-3 text-sm text-rose-400">{team_error.get()}</p> }.into_any();
+                    }
+                    let members = team.get();
+                    if members.is_empty() {
+                        return view! { <p class="mt-3 text-sm text-slate-500">"No one is assigned to this case yet."</p> }.into_any();
+                    }
+                    view! {
+                        <ul class="mt-4 space-y-4">
+                            {members
+                                .into_iter()
+                                .map(|member| {
+                                    let access = access_label(&member.capabilities);
+                                    let href = if member.role.is_some() {
+                                        format!("/admin/users/{}", member.user_id)
+                                    } else {
+                                        format!("/profile/{}", member.user_id)
+                                    };
+                                    view! {
+                                        <li class="flex items-center gap-3">
+                                            <span
+                                                aria-hidden="true"
+                                                class="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[#f3ece1] text-sm font-bold text-[#5b4f43]"
+                                            >
+                                                {initials(&member.name)}
+                                            </span>
+                                            <div class="min-w-0 flex-1">
+                                                <A
+                                                    href=href
+                                                    attr:class="block truncate font-bold hover:text-primary-300"
+                                                >
+                                                    {member.name}
+                                                </A>
+                                                {member.role.map(|role| view! {
+                                                    <span class="block text-xs text-slate-500">{role.label()}</span>
+                                                })}
+                                            </div>
+                                            {access.map(|(label, colors)| view! {
+                                                <span class=badge_pill(colors)>{label}</span>
+                                            })}
+                                        </li>
+                                    }
+                                })
+                                .collect_view()}
+                        </ul>
+                    }
+                        .into_any()
+                }}
+            </section>
+        }
+        .into_any()
+    };
+
+
 
     let intake = Memo::new(move |_| properties.with(|all| intake_status(all)));
     let intake_item = move || {
         let (intake_active, intake_summary) = intake.get();
         (show_intake && intake_active > 0).then(|| {
             view! {
-                <li class="flex flex-wrap items-center justify-between gap-3 py-3">
-                    <div class="min-w-0">
-                        <p class="flex flex-wrap items-center gap-2 font-semibold">
-                            "Case intake"
-                            <span class="rounded-full bg-amber-500/15 px-2 py-0.5 text-xs font-semibold text-amber-300">
-                                {format!("{intake_active} active")}
-                            </span>
-                        </p>
-                        <p class="mt-0.5 text-sm text-slate-500">{intake_summary.clone()}</p>
-                    </div>
+                <div class=format!("{TILE} border-[#fcd34d] bg-[#fffdf5]")>
+                    <span class=format!("{TILE_ICON} bg-[#fef3c7] text-[#b45309]")>
+                        <svg class="h-5 w-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="4" width="12" height="17" rx="2"></rect><path d="M9 4h6v3H9z"></path><path d="M9 12h6M9 16h4"></path></svg>
+                    </span>
+                    <p class=format!("{TILE_TITLE} flex flex-wrap items-center gap-1")>
+                        "Case intake"
+                        <span class="rounded-full bg-[#fef3c7] px-2 text-xs font-semibold leading-5 text-[#7a4a06]">
+                            {format!("{intake_active} active")}
+                        </span>
+                    </p>
+                    <p class=format!("{TILE_TEXT} text-slate-500")>{intake_summary.clone()}</p>
                     <A
                         href=format!("/cases/{}/intake", case_sv.get_value())
-                        attr:class="shrink-0 rounded-full bg-primary-600 px-4 py-2 text-sm font-semibold text-white hover:bg-primary-700"
+                        attr:class=format!("{TILE_BUTTON} {BTN_PRIMARY}")
                     >
                         "Open intake"
                     </A>
-                </li>
+                </div>
             }
         })
     };
 
-    let draft_items = move || {
-        drafts
+    let my_drafts = Memo::new(move |_| {
+        if !accepts_changes {
+            return Vec::new();
+        }
+        let case_id = case_sv.get_value();
+        let viewer = viewer_id.get_value();
+        let mut items: Vec<DraftItem> = drafts
             .get()
             .into_iter()
-            .filter(|n| viewer_id.with_value(|v| n.author_user_id == *v))
-            .map(|n| {
-                let href = format!("/cases/{}/notes/{}", case_sv.get_value(), n.id);
-                view! {
-                    <li class="flex flex-wrap items-center justify-between gap-3 py-3">
-                        <div class="min-w-0">
-                            <p class="font-semibold">
-                                {format!("Your note from {} is still a draft", month_day(&n.activity_date))}
-                            </p>
-                            <p class="mt-0.5 text-sm text-slate-500">
-                                "Only you and admins can see it until it's finalized."
-                            </p>
-                        </div>
-                        <A
-                            href=href
-                            attr:class="shrink-0 rounded-full border border-slate-700 bg-slate-900 px-4 py-2 text-sm font-semibold text-slate-200 hover:bg-slate-950"
-                        >
-                            "Open draft"
-                        </A>
-                    </li>
-                }
+            .map(|n| DraftItem {
+                href: format!("/cases/{case_id}/notes/{}", n.id),
+                line: format!("Case note from {}", month_day(&n.activity_date)),
+                title: format!("Your note from {} is still a draft", month_day(&n.activity_date)),
+                text: "Only you and admins can see it until it's finalized.",
+                at: n.created_at,
             })
-            .collect::<Vec<_>>()
-    };
+            .collect();
+        items.extend(
+            memo_drafts
+                .get()
+                .into_iter()
+                .filter(|m| {
+                    m.author_id == viewer
+                        && matches!(m.status, MemoStatus::Draft | MemoStatus::RevisionsRequested)
+                })
+                .map(|m| {
+                    let revise = m.status == MemoStatus::RevisionsRequested;
+                    DraftItem {
+                        href: format!("/cases/{case_id}/legal-memos/{}", m.id),
+                        line: format!("Legal memo: {}", m.title),
+                        title: if revise {
+                            format!("Your legal memo \u{201c}{}\u{201d} needs revisions", m.title)
+                        } else {
+                            format!("Your legal memo \u{201c}{}\u{201d} is still a draft", m.title)
+                        },
+                        text: if revise {
+                            "The attorney asked for changes before approving it."
+                        } else {
+                            "Finish it and send it for attorney review."
+                        },
+                        at: m.created_at.clone(),
+                    }
+                }),
+        );
+        items.extend(
+            closing_drafts
+                .get()
+                .into_iter()
+                .filter(|c| c.author_id == viewer && c.state == NoteState::Draft)
+                .map(|c| DraftItem {
+                    href: format!("/cases/{case_id}/closing-notes/{}", c.id),
+                    line: "Closing note".to_string(),
+                    title: "Your closing note is still a draft".to_string(),
+                    text: "Finish it to close or decline the case.",
+                    at: c.created_at,
+                }),
+        );
+        items.sort_by(|a, b| a.at.cmp(&b.at));
+        items
+    });
 
-    let needs_count = move || {
-        let own_drafts = drafts.with(|all| {
-            all.iter()
-                .filter(|n| viewer_id.with_value(|v| n.author_user_id == *v))
-                .count()
-        });
-        own_drafts + usize::from(show_intake && intake.with(|(active, _)| *active > 0))
-    };
-
-    let needs_you = view! {
-        <section class=CARD aria-labelledby="needs-you-heading">
-            <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
-                <h2 id="needs-you-heading" class="text-xl font-semibold">"What needs you today"</h2>
-                <span class="whitespace-nowrap rounded-full bg-slate-950 px-2.5 py-0.5 text-xs font-semibold text-slate-400">
-                    {move || match needs_count() {
-                        1 => "1 item".to_string(),
-                        n => format!("{n} items"),
-                    }}
+    let draft_tile = |body: AnyView| {
+        view! {
+            <div class=format!("{TILE} border-[#efe6d8] bg-white")>
+                <span class=format!("{TILE_ICON} bg-[#f3ece1] text-[#5b4f43]")>
+                    {icon(Icon::Pencil, "h-[19px] w-[19px]")}
                 </span>
+                {body}
             </div>
+        }
+    };
+    let ai_waiting = move || ai.is_some_and(|ai| ai.undecided() > 0);
+    let intake_waiting = move || show_intake && intake.with(|(active, _)| *active > 0);
+    let drafts_tile = move || {
+        let items = my_drafts.get();
+        let free = MAX_TILES - usize::from(intake_waiting()) - usize::from(ai_waiting());
+        if items.len() <= free {
+            return items
+                .into_iter()
+                .map(|d| draft_tile(view! {
+                    <p class=TILE_TITLE>{d.title}</p>
+                    <p class=format!("{TILE_TEXT} text-slate-500")>{d.text}</p>
+                    <A href=d.href attr:class=format!("{TILE_BUTTON} {BTN}")>"Open draft"</A>
+                }.into_any()))
+                .collect_view()
+                .into_any();
+        }
+        let oldest = items[0].href.clone();
+        draft_tile(view! {
+            <p class=TILE_TITLE>{format!("You have {} drafts on this case", items.len())}</p>
+            <ul class=format!("{TILE_TEXT} space-y-1")>
+                {items
+                    .into_iter()
+                    .map(|d| view! {
+                        <li class="truncate"><A href=d.href attr:class=LINK>{d.line}</A></li>
+                    })
+                    .collect_view()}
+            </ul>
+            <A href=oldest attr:class=format!("{TILE_BUTTON} {BTN}")>"Open oldest draft"</A>
+        }.into_any())
+        .into_any()
+    };
+
+    let other_count = move || {
+        my_drafts.with(Vec::len) + usize::from(intake_waiting()) + usize::from(ai_waiting())
+    };
+    let overdue_count =
+        move || my_tasks.with(|t| t.iter().filter(|t| matches!(t.due, Due::Overdue(_))).count());
+    let today_count = move || my_tasks.with(|t| t.iter().filter(|t| t.due == Due::Today).count());
+    let needs_count = move || other_count() + my_tasks.with(Vec::len);
+    let needs_summary = move || {
+        let mut parts = Vec::new();
+        let overdue = overdue_count();
+        if overdue > 0 {
+            parts.push(format!("{overdue} overdue"));
+        }
+        let today = today_count();
+        if today > 0 {
+            parts.push(format!("{today} due today"));
+        }
+        let rest = needs_count() - overdue - today;
+        if rest > 0 {
+            let word = if parts.is_empty() { "" } else { "other " };
+            parts.push(match rest {
+                1 => format!("1 {word}item"),
+                n => format!("{n} {word}items"),
+            });
+        }
+        parts.join(" \u{b7} ")
+    };
+
+    let needs_loading = move || {
+        notes_loading.get()
+            || drafts_loading.get()
+            || plan.is_some_and(|plan| plan.loading.get())
+            || ai.is_some_and(|ai| ai.data.with(Option::is_none) && ai.load_error.with(String::is_empty))
+    };
+    let needs_error = move || {
+        [
+            Some(notes_error),
+            Some(drafts_error),
+            plan.map(|plan| plan.error),
+            ai.map(|ai| ai.load_error),
+        ]
+            .into_iter()
+            .flatten()
+            .map(|error| error.get())
+            .find(|error| !error.is_empty())
+            .unwrap_or_default()
+    };
+    let needs_you = view! {
+        <section aria-labelledby="needs-you-heading">
+            <h2 id="needs-you-heading" class="font-serif text-2xl font-semibold text-slate-200">"What needs you today"</h2>
             <Show
-                when=move || { needs_count() > 0 }
+                when=move || { !needs_loading() && needs_count() > 0 }
                 fallback=move || {
-                    let message = if notes_loading.get() {
+                    let message = if needs_loading() {
                         "Loading\u{2026}".to_string()
-                    } else if !notes_error.get().is_empty() {
-                        notes_error.get()
+                    } else if !needs_error().is_empty() {
+                        needs_error()
                     } else {
                         "Nothing needs you on this case right now.".to_string()
                     };
-                    view! { <p class="mt-3 text-sm text-slate-500">{message}</p> }
+                    view! { <p class="mt-1 text-sm text-slate-500">{message}</p> }
                 }
             >
-                <ul class="mt-1 divide-y divide-slate-800">
-                    {intake_item}
-                    {draft_items}
-                </ul>
+                <p class="mt-0.5 text-slate-500">{needs_summary}</p>
+                <Show when=move || !needs_error().is_empty()>
+                    <p role="alert" class="mt-1 text-sm text-rose-300">{needs_error}</p>
+                </Show>
+                <div class="mt-3.5 space-y-3.5">
+                    {plan.map(|plan| view! {
+                        <Show when=move || my_tasks.with(|t| !t.is_empty())>
+                            <YourTasks tasks=my_tasks plan=plan can_complete={can_edit_plan || can_note_plan} />
+                        </Show>
+                    })}
+                    <Show when=move || { other_count() > 0 }>
+                        <div class="grid grid-cols-[repeat(auto-fit,minmax(min(220px,100%),1fr))] gap-3.5">
+                            {intake_item}
+                            {ai.map(|ai| view! { <AiNeedsYouItem ai=ai /> })}
+                            {drafts_tile}
+                        </div>
+                    </Show>
+                </div>
             </Show>
         </section>
     };
@@ -274,171 +592,68 @@ pub fn CaseOverview(
         .into_any()
     };
 
-    let client_details = move || {
-        if !show_people {
-            return ().into_any();
-        }
-        // Only the general intake's own answers, read the way the rest of the
-        // intake code reads them, so a shared or custom field that happens to be
-        // called "Phone" is never taken for the client's phone.
-        let answers = properties.with(|props| {
-            crate::helpers::case_questionnaires::answers_for(
-                props,
-                &crate::helpers::case_questionnaires::GENERAL_QUESTIONNAIRE,
-            )
-        });
-        let linked = contacts.get();
-        let person = |c: &CaseContact| PersonOnFile {
-            name: c.contact_name.clone(),
-            email: c.email.clone(),
-            phone: c.phone.clone(),
-            note: c.note.clone(),
-        };
-        let client = linked
-            .iter()
-            .filter(|c| c.role == CaseContactRole::Client)
-            .max_by_key(|c| c.is_primary)
-            .map(person);
-        let emergency: Vec<PersonOnFile> = linked
-            .iter()
-            .filter(|c| c.role == CaseContactRole::EmergencyContact)
-            .map(person)
-            .collect();
-        let signed = signup.get();
-        let signup_on_file = signed.as_ref().map(|s| SignupOnFile {
-            legal_name: s.legal_name.clone(),
-            email: s.email.clone(),
-            phone: s.phone.clone(),
-            emergency_name: s.emergency_name.clone(),
-            emergency_relationship: s.emergency_relationship.clone(),
-            emergency_phone: s.emergency_phone.clone(),
-        });
-        let card = ClientCard::gather(&answers, client.as_ref(), &emergency, signup_on_file.as_ref());
-        if card.is_empty() && signed.is_none() {
-            return ().into_any();
-        }
-        let not_on_file = || view! { <span class="text-slate-500">"Not on file"</span> };
-        let value_or_blank = move |value: String| {
-            if value.is_empty() { not_on_file().into_any() } else { view! { <span class="break-words">{value}</span> }.into_any() }
-        };
-        let warning = |text: Option<String>| text.map(|text| view! {
-            <span class="ml-1.5 inline-block rounded-full bg-rose-500/15 px-2 py-0.5 text-xs font-semibold text-rose-300">{text}</span>
-        });
-        let name_line = if card.preferred_name.is_empty() || card.preferred_name == card.name {
-            card.name.clone()
-        } else {
-            format!("{} (goes by {})", card.name, card.preferred_name)
-        };
-        let pdf_href = format!(
-            "/api/cases/{}/service-agreement.pdf",
-            crate::helpers::format::encode_query(&case_sv.get_value())
-        );
-        let open_agreement_folder = move |_| on_open_folder.run("Intake/Service Agreement".to_string());
-        view! {
-            <section class=CARD aria-labelledby="client-details-heading">
-                <div class=CARD_HEAD>
-                    <h2 id="client-details-heading" class="text-[19px] font-semibold">"Client details"</h2>
-                </div>
-                <dl class="mt-3.5 grid gap-x-8 gap-y-2.5 text-sm sm:grid-cols-2">
-                    <div>
-                        <dt class="text-xs font-semibold uppercase tracking-wide text-slate-500">"Name"</dt>
-                        <dd class="font-semibold text-slate-100">{value_or_blank(name_line)}</dd>
-                    </div>
-                    <div>
-                        <dt class="text-xs font-semibold uppercase tracking-wide text-slate-500">"Address"</dt>
-                        <dd class="text-slate-200">
-                            {value_or_blank(card.address.clone())}
-                            {warning(card.address_warning())}
-                        </dd>
-                        {(!card.mailing_address.is_empty()).then(|| view! {
-                            <dd class="mt-1 text-slate-300">"Safe mailing address: " {card.mailing_address.clone()}</dd>
-                        })}
-                    </div>
-                    <div>
-                        <dt class="text-xs font-semibold uppercase tracking-wide text-slate-500">"Phone"</dt>
-                        <dd class="text-slate-200">{value_or_blank(card.phone.clone())} {warning(card.phone_warning())}</dd>
-                    </div>
-                    <div>
-                        <dt class="text-xs font-semibold uppercase tracking-wide text-slate-500">"Email"</dt>
-                        <dd class="text-slate-200">{value_or_blank(card.email.clone())} {warning(card.email_warning())}</dd>
-                    </div>
-                    {(!card.safe_methods.is_empty() || !card.best_time.is_empty()).then(|| {
-                        let mut parts = Vec::new();
-                        if !card.safe_methods.is_empty() {
-                            parts.push(card.safe_methods.join(", "));
-                        }
-                        if !card.best_time.is_empty() {
-                            parts.push(format!("best time: {}", card.best_time.to_lowercase()));
-                        }
-                        view! {
-                            <div>
-                                <dt class="text-xs font-semibold uppercase tracking-wide text-slate-500">"Safe to use"</dt>
-                                <dd class="text-slate-200">{parts.join("; ")}</dd>
-                            </div>
-                        }
-                    })}
-                    <div>
-                        <dt class="text-xs font-semibold uppercase tracking-wide text-slate-500">"Emergency contacts"</dt>
-                        {if card.emergency.is_empty() {
-                            view! { <dd>{not_on_file()}</dd> }.into_any()
-                        } else {
-                            card.emergency.iter().map(|line| {
-                                let detail = [line.relationship.as_str(), line.phone.as_str()]
-                                    .into_iter()
-                                    .filter(|part| !part.is_empty())
-                                    .collect::<Vec<_>>()
-                                    .join(" \u{b7} ");
-                                view! {
-                                    <dd class="text-slate-200">
-                                        <span class="font-semibold">{line.name.clone()}</span>
-                                        {(!detail.is_empty()).then(|| view! { <span class="text-slate-400">" \u{b7} " {detail}</span> })}
-                                    </dd>
-                                }
-                            }).collect_view().into_any()
-                        }}
-                    </div>
-                    <div>
-                        <dt class="text-xs font-semibold uppercase tracking-wide text-slate-500">"Service agreement"</dt>
-                        {match signed {
-                            Some(s) => view! {
-                                <dd class="text-slate-200">
-                                    "Signed online " {s.signed_at} {(!s.signature_name.is_empty()).then(|| format!(" by {}", s.signature_name))}
-                                </dd>
-                                {s.can_download.then(|| view! {
-                                    <dd class="mt-1">
-                                        <a href=pdf_href.clone() class=LINK download="service-agreement.pdf">"Download the signed agreement (PDF)"</a>
-                                    </dd>
-                                })}
-                            }.into_any(),
-                            None => view! { <dd class="text-slate-400">"No online signature on file."</dd> }.into_any(),
-                        }}
-                        {show_case_info.then(|| view! {
-                            <dd class="mt-1">
-                                <button type="button" on:click=open_agreement_folder class=LINK>
-                                    "Open uploaded copies (Intake \u{203a} Service Agreement)"
-                                </button>
-                            </dd>
-                        })}
-                    </div>
-                </dl>
-                <p class="mt-3.5 text-xs text-slate-500">
-                    "From the intake, the client\u{2019}s contact record and their online signup. Update them on the Intake tab."
-                </p>
-            </section>
-        }
-        .into_any()
-    };
-
     let client_label = if client_first_name.is_empty() {
         "The client can see these".to_string()
     } else {
         format!("{client_first_name} can see these")
+    };
+    // Client details, with intake safety notes; only loaded when `show_people` is true.
+    let client_details = move || {
+        let client = contacts.with(|all| {
+            all.iter()
+                .filter(|c| c.role == CaseContactRole::Client && !c.contact_archived)
+                .max_by_key(|c| c.is_primary)
+                .cloned()
+        })?;
+        let safety = properties.with(|all| {
+            let mut safety = crate::helpers::client_safety::ClientSafety::default();
+            for p in all
+                .iter()
+                .filter(|p| p.visibility == Visibility::VolunteerOnly)
+                .filter(|p| p.section == crate::helpers::case_questionnaires::GENERAL_QUESTIONNAIRE.section)
+            {
+                safety.add_answer(&p.key, &p.value);
+            }
+            safety
+        });
+        let warnings = safety.warnings();
+        let safe_line = safety.safe_line();
+        let row = |label: &'static str, value: String| {
+            (!value.trim().is_empty()).then(|| {
+                view! {
+                    <div class="flex justify-between gap-3">
+                        <dt class="text-slate-500">{label}</dt>
+                        <dd class="min-w-0 text-right break-words">{value}</dd>
+                    </div>
+                }
+            })
+        };
+        Some(view! {
+            <div class="mt-3.5 rounded-[14px] border border-slate-800 px-4 py-3">
+                <p class="text-sm font-semibold text-slate-400">"Client"</p>
+                <A
+                    href=format!("/contacts/{}", client.contact_id)
+                    attr:class="mt-1 block font-bold hover:text-primary-300"
+                >
+                    {client.contact_name}
+                </A>
+                <dl class="mt-2 space-y-1 text-[14.5px]">
+                    {row("Phone", client.phone)}
+                    {row("Email", client.email)}
+                </dl>
+                {(!warnings.is_empty()).then(|| view! {
+                    <p class="mt-2 text-sm font-semibold text-rose-400">{warnings.join(" \u{b7} ")}</p>
+                })}
+                {safe_line.map(|line| view! { <p class="mt-1 text-sm text-slate-500">{line}</p> })}
+            </div>
+        })
     };
     let case_info = view! {
         <section class=CARD aria-labelledby="case-info-heading">
             <div class=CARD_HEAD>
                 <h2 id="case-info-heading" class="text-[19px] font-semibold">"Case information"</h2>
             </div>
+            {client_details}
             <p class="mt-3.5 flex items-center gap-1.5 text-sm font-semibold text-slate-400">
                 <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z"></path><circle cx="12" cy="12" r="3"></circle></svg>
                 {client_label}
@@ -449,11 +664,22 @@ pub fn CaseOverview(
                     .into_iter()
                     .filter(|p| p.visibility == Visibility::Shared)
                     .filter(|p| !p.value.trim().is_empty())
-                    .map(|p| view! {
-                        <div class="flex justify-between gap-3">
-                            <dt class="text-slate-500">{p.key}</dt>
-                            <dd class="text-right">{p.value}</dd>
-                        </div>
+                    .map(|p| {
+                        // A long answer, such as pasted intake notes, reads as a
+                        // paragraph under its name instead of a narrow
+                        // right-aligned column beside it.
+                        let long = is_long_answer(&p.value);
+                        let value = reflow_pasted_text(&p.value);
+                        view! {
+                            <div class=if long { "flex flex-col gap-1" } else { "flex justify-between gap-3" }>
+                                <dt class="text-slate-500">{p.key}</dt>
+                                <dd class=if long {
+                                    "min-w-0 wrap-anywhere whitespace-pre-wrap"
+                                } else {
+                                    "text-right"
+                                }>{value}</dd>
+                            </div>
+                        }
                     })
                     .collect::<Vec<_>>()}
             </dl>
@@ -464,11 +690,19 @@ pub fn CaseOverview(
                     <dl class="mt-2 space-y-2 text-[14.5px]">
                         {legal
                             .into_iter()
-                            .map(|(label, value)| view! {
-                                <div class="flex justify-between gap-3">
-                                    <dt class="shrink-0 text-slate-500">{label}</dt>
-                                    <dd class="min-w-0 text-right break-words">{value}</dd>
-                                </div>
+                            .map(|(label, value)| {
+                                let long = is_long_answer(&value);
+                                let value = reflow_pasted_text(&value);
+                                view! {
+                                    <div class=if long { "flex flex-col gap-1" } else { "flex justify-between gap-3" }>
+                                        <dt class="shrink-0 text-slate-500">{label}</dt>
+                                        <dd class=if long {
+                                            "min-w-0 wrap-anywhere whitespace-pre-wrap"
+                                        } else {
+                                            "min-w-0 text-right break-words"
+                                        }>{value}</dd>
+                                    </div>
+                                }
                             })
                             .collect_view()}
                     </dl>
@@ -521,7 +755,7 @@ pub fn CaseOverview(
                 <h2 id="activity-heading" class="text-[19px] font-semibold">"Recent activity"</h2>
             </div>
             {move || {
-                let items: Vec<_> = notes
+                let mut entries: Vec<(String, String, &'static str)> = notes
                     .get()
                     .into_iter()
                     .filter(|n| n.state != CaseNoteState::Discarded)
@@ -538,13 +772,22 @@ pub fn CaseOverview(
                         } else {
                             (format!("{kind} finalized by {}", n.author), "bg-slate-700")
                         };
-                        view! {
-                            <li class="relative">
-                                <span class=format!("absolute -left-[25px] top-1.5 h-3 w-3 rounded-full border-2 border-slate-900 {dot}")></span>
-                                <p class="text-sm text-slate-500">{month_day(&n.activity_date)}</p>
-                                <p>{what}</p>
-                            </li>
-                        }
+                        (n.activity_date, what, dot)
+                    })
+                    .collect();
+                if let Some((at, what)) = ai.and_then(|ai| ai.activity()) {
+                    entries.push((at, what, "bg-[#8fc1ea]"));
+                    entries.sort_by(|a, b| b.0.get(..10).cmp(&a.0.get(..10)));
+                    entries.truncate(RECENT_LIMIT);
+                }
+                let items: Vec<_> = entries
+                    .into_iter()
+                    .map(|(at, what, dot)| view! {
+                        <li class="relative">
+                            <span class=format!("absolute -left-[25px] top-1.5 h-3 w-3 rounded-full border-2 border-slate-900 {dot}")></span>
+                            <p class="text-sm text-slate-500">{month_day(&at)}</p>
+                            <p>{what}</p>
+                        </li>
                     })
                     .collect();
                 if items.is_empty() {
@@ -569,36 +812,53 @@ pub fn CaseOverview(
         </section>
     };
 
-    // The client's details and case information lead the main column and
-    // recommended next steps end it; the case team is on the Intake tab.
     view! {
-        <div class="grid items-start gap-6 xl:grid-cols-[minmax(0,1fr)_20rem]">
+        <div class="grid items-start gap-7 xl:grid-cols-[minmax(0,1fr)_300px]">
             <div class="min-w-0 space-y-6">
-                {client_details}
-                {show_case_info.then_some(case_info)}
+                {needs_you}
+                {plan.map(|plan| view! { <CasePlanCard case_id=case_sv.get_value() plan=plan can_edit=can_edit_plan can_note=can_note_plan /> })}
+                {ai.map(|ai| view! {
+                    <AiSummaryCard ai=ai />
+                    <AiPlanCard ai=ai />
+                })}
                 <Show when=move || managing_people.get()>
                     <CaseContactsPanel case_id=case_sv.get_value() can_edit=can_edit_people />
                 </Show>
-                {show_plan.then(|| view! { <CasePlanCard case_id=case_sv.get_value() can_edit=can_edit_plan can_note=can_note_plan /> })}
+                <Show when=move || editing_team.get()>
+                    <CaseTeam
+                        case_id=case_sv.get_value()
+                        is_site_admin=is_site_admin
+                        reload=editor_reload
+                        on_close=close_team_editor
+                    />
+                </Show>
+                {show_case_info.then_some(case_info)}
             </div>
             <aside class="space-y-6" aria-label="Case at a glance">
-                {needs_you}
                 {people_summary}
-                {show_team.then(|| view! { <CaseTeamCard case_id=case_sv.get_value() /> })}
+                {team_summary}
                 {recent_activity}
             </aside>
         </div>
     }
 }
 
-fn short_date(raw: &str) -> String {
-    raw.get(..10).unwrap_or(raw).to_string()
-}
-
-pub(crate) fn month_day(raw: &str) -> String {
-    match crate::helpers::format::date_parts(raw) {
-        Some((month, day, _)) => format!("{month} {day}"),
-        None => short_date(raw),
+async fn own_note_drafts(case_id: String) -> Result<Vec<CaseNoteListItem>, ServerFnError> {
+    let filters = CaseNoteListFilters {
+        state: Some(CaseNoteState::Draft),
+        mine_only: true,
+        ..CaseNoteListFilters::default()
+    };
+    let mut items = Vec::new();
+    let mut offset = 0;
+    loop {
+        let page = list_case_notes(case_id.clone(), filters.clone(), offset, DRAFT_PAGE).await?;
+        let fetched = i64::try_from(page.items.len()).unwrap_or(DRAFT_PAGE);
+        items.extend(page.items);
+        offset += fetched;
+        if fetched < DRAFT_PAGE || offset >= page.total {
+            return Ok(items);
+        }
     }
 }
 

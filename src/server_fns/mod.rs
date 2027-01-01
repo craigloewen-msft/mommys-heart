@@ -17,11 +17,14 @@
 
 pub mod admin_activity;
 pub mod admin_requests;
+pub mod ai_case;
 pub mod audit;
 pub mod auth;
 pub mod bulk_properties;
 pub mod capabilities;
+pub mod case_closing;
 pub mod case_contacts;
+pub mod case_intakes;
 pub mod case_notes;
 pub mod case_plan;
 pub mod case_properties;
@@ -29,6 +32,7 @@ pub mod case_team;
 pub mod cases;
 pub mod channel_notifications;
 pub mod channels;
+pub mod client_uploads;
 pub mod closing_notes;
 pub mod contact_directory;
 pub mod contact_mail;

@@ -72,13 +72,15 @@ struct SummaryRow {
     title: String,
     status: String,
     version: i32,
+    author_id: String,
     author_name: String,
+    created_at: chrono::DateTime<chrono::Utc>,
     updated_at: chrono::DateTime<chrono::Utc>,
 }
 
 pub async fn list(case_id: &str) -> Result<Vec<LegalMemoSummary>, sqlx::Error> {
     let rows = sqlx::query_as::<_, SummaryRow>(
-        "SELECT id, title, status, version, author_name, updated_at
+        "SELECT id, title, status, version, author_id, author_name, created_at, updated_at
          FROM legal_memos WHERE case_id = $1 ORDER BY seq DESC",
     )
     .bind(case_id)
@@ -91,7 +93,9 @@ pub async fn list(case_id: &str) -> Result<Vec<LegalMemoSummary>, sqlx::Error> {
             title: r.title,
             status: MemoStatus::from_slug(&r.status).unwrap_or(MemoStatus::Draft),
             version: r.version,
+            author_id: r.author_id,
             author_name: r.author_name,
+            created_at: local_stamp(r.created_at),
             updated_on: local_stamp(r.updated_at)[..10].to_string(),
         })
         .collect())
@@ -955,4 +959,44 @@ async fn record(
         Visibility::VolunteerOnly,
     )
     .await
+}
+
+pub struct ApprovedMemo {
+    pub version_id: String,
+    pub title: String,
+    pub version: i32,
+    pub content: LegalMemoContent,
+    pub approved_by: String,
+    pub approved_at: chrono::DateTime<chrono::Utc>,
+}
+
+pub async fn approved_for_ai(
+    conn: &mut sqlx::PgConnection,
+    case_id: &str,
+) -> Result<Vec<ApprovedMemo>, sqlx::Error> {
+    let rows = sqlx::query_as::<_, (String, String, i32, String, String, chrono::DateTime<chrono::Utc>)>(
+        "SELECT id, title, version, content, actor_name, created_at
+         FROM (SELECT DISTINCT ON (v.memo_id)
+                      v.id, v.title, v.version, v.content::text AS content, v.actor_name,
+                      v.created_at, v.seq
+               FROM legal_memo_versions v JOIN legal_memos m ON m.id = v.memo_id
+               WHERE m.case_id = $1 AND v.event = 'approved'
+               ORDER BY v.memo_id, v.seq DESC) latest
+         ORDER BY seq",
+    )
+    .bind(case_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut memos = Vec::with_capacity(rows.len());
+    for (version_id, title, version, content, approved_by, approved_at) in rows {
+        memos.push(ApprovedMemo {
+            version_id,
+            title,
+            version,
+            content: parse_content(&content)?,
+            approved_by,
+            approved_at,
+        });
+    }
+    Ok(memos)
 }

@@ -80,6 +80,10 @@ async fn main() {
     // filing of note records at all.
     mommys_heart_app::server::case_note_records::start_filing_backfill();
     mommys_heart_app::server::case_records::start_filing_backfill();
+    mommys_heart_app::server::intake_contacts::start_client_catch_up();
+
+    // Give volunteers approved before approval created contacts their contact.
+    mommys_heart_app::server::db::volunteer_applicants::start_contact_backfill();
 
     // Kick off document ingestion in the background so the server starts
     // serving immediately; the RAG store fills in once embeddings complete.
@@ -92,6 +96,8 @@ async fn main() {
     // Same for the durable email-delivery-failure log surfaced in the admin
     // dashboard.
     mommys_heart_app::server::db::email_failures::start_retention_task();
+
+    mommys_heart_app::server::ai_case::start_stale_generation_sweep();
 
     // Initialize the process-local contact-mail task service and close any
     // history row left active by an earlier process stop.

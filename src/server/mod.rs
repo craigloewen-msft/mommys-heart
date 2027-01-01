@@ -2,6 +2,7 @@
 //! RAG chatbot pipeline, and CAPTCHA verification. The app's request handlers
 //! themselves live in [`crate::server_fns`] as Leptos server functions.
 
+pub mod ai_case;
 pub mod api;
 pub mod auth;
 pub mod captcha;
@@ -15,6 +16,7 @@ pub mod db;
 pub mod docs;
 pub mod docx;
 pub mod email;
+pub mod intake_contacts;
 pub mod notifications;
 pub mod permissions;
 pub mod rag;

@@ -227,7 +227,9 @@ pub struct LegalMemoSummary {
     pub title: String,
     pub status: MemoStatus,
     pub version: i32,
+    pub author_id: String,
     pub author_name: String,
+    pub created_at: String,
     pub updated_on: String,
 }
 
@@ -312,7 +314,7 @@ pub struct MemoProblem {
 pub const STALE_MEMO_ERROR: &str =
     "This memo was changed in another window. Reload to get the latest version.";
 
-pub const MEMO_FOLDER: [&str; 2] = ["Intake", "Legal Memo"];
+pub const MEMO_FOLDER: &[&str] = crate::helpers::new_case_folders::LEGAL_MEMO;
 pub const DOCKET_KEYS: [&str; 2] = ["Index or docket number", "Docket number 1"];
 pub const COURT_KEYS: [&str; 3] = ["Court location", "Court", "Court 1"];
 

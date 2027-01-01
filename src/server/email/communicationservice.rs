@@ -16,6 +16,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, Notify};
 
+use crate::helpers::email_address::{is_valid, show_hidden};
 use crate::server::config::{Brand, EmailConfig};
 use crate::server::email::templates::{self, RenderedEmail};
 
@@ -23,6 +24,9 @@ type HmacSha256 = Hmac<Sha256>;
 
 /// The GA data-plane API version for ACS Email.
 const API_VERSION: &str = "2023-03-31";
+/// The current GA version, which documents inline (CID) attachments; used only
+/// for messages that carry images.
+const API_VERSION_INLINE_IMAGES: &str = "2025-09-01";
 
 /// How many times to attempt a send before giving up (1 initial try + retries).
 const MAX_ATTEMPTS: u32 = 3;
@@ -85,6 +89,17 @@ pub struct EmailMessage {
     pub html: String,
     /// Plain-text fallback body.
     pub plain_text: String,
+    /// Images the HTML shows by `cid:` reference.
+    pub inline_images: Vec<InlineImage>,
+}
+
+/// An image sent inside an email and shown with `<img src="cid:...">`.
+#[derive(Clone, Debug)]
+pub struct InlineImage {
+    pub content_id: String,
+    pub file_name: String,
+    pub content_type: String,
+    pub data: Vec<u8>,
 }
 
 /// One recipient submitted to the high-level batch delivery path.
@@ -110,14 +125,15 @@ pub async fn send_contact_batch(
     recipients: &[EmailBatchRecipient],
     subject: &str,
     body: &str,
+    images: &[InlineImage],
 ) -> Vec<EmailBatchOutcome> {
     let (allowed, mut outcomes) = filter_do_not_contact(task_id, recipients).await;
     if allowed.is_empty() {
         return outcomes;
     }
-    let email = templates::contact_mail(&Brand::from_env(), subject, body);
+    let email = templates::contact_mail(&Brand::from_env(), subject, body, images);
     let context = format!("Contact mail task {task_id}");
-    outcomes.extend(send_standard_batch(&allowed, &email, &context).await);
+    outcomes.extend(send_standard_batch(&allowed, &email, images, &context).await);
     outcomes
 }
 
@@ -173,6 +189,7 @@ async fn filter_do_not_contact(
 async fn send_standard_batch(
     recipients: &[EmailBatchRecipient],
     email: &RenderedEmail,
+    images: &[InlineImage],
     context: &str,
 ) -> Vec<EmailBatchOutcome> {
     let cfg = EmailConfig::from_env();
@@ -206,6 +223,7 @@ async fn send_standard_batch(
                     subject: email.subject.clone(),
                     html: email.html.clone(),
                     plain_text: email.plain_text.clone(),
+                    inline_images: images.to_vec(),
                 },
             )
             .await
@@ -250,11 +268,16 @@ fn batch_email_recipient(recipient: &EmailBatchRecipient) -> EmailRecipient {
 pub async fn send_email(cfg: &EmailConfig, msg: &EmailMessage) -> Result<(), String> {
     let base = cfg.endpoint.trim_end_matches('/');
     let host = host_of(base)?;
-    let path_and_query = format!("/emails:send?api-version={API_VERSION}");
+    let api_version = if msg.inline_images.is_empty() {
+        API_VERSION
+    } else {
+        API_VERSION_INLINE_IMAGES
+    };
+    let path_and_query = format!("/emails:send?api-version={api_version}");
     let url = format!("{base}{path_and_query}");
 
     let (recipients, recipient_summary) = recipients_json(&msg.recipients)?;
-    let body = json!({
+    let mut body = json!({
         "senderAddress": cfg.sender_address,
         "content": {
             "subject": msg.subject,
@@ -263,6 +286,20 @@ pub async fn send_email(cfg: &EmailConfig, msg: &EmailMessage) -> Result<(), Str
         },
         "recipients": recipients,
     });
+    if !msg.inline_images.is_empty() {
+        body["attachments"] = msg
+            .inline_images
+            .iter()
+            .map(|image| {
+                json!({
+                    "name": image.file_name,
+                    "contentType": image.content_type,
+                    "contentInBase64": STANDARD.encode(&image.data),
+                    "contentId": image.content_id,
+                })
+            })
+            .collect();
+    }
     // Serialize once: the exact bytes we hash must be the exact bytes we send.
     let serialized =
         serde_json::to_string(&body).map_err(|e| format!("email encode failed: {e}"))?;
@@ -273,7 +310,16 @@ pub async fn send_email(cfg: &EmailConfig, msg: &EmailMessage) -> Result<(), Str
     // because the `x-ms-date` header (and thus the signature) must be current.
     let mut attempt = 1;
     let result = loop {
-        match try_send(cfg, &url, &path_and_query, &host, &serialized).await {
+        match try_send(
+            cfg,
+            &url,
+            &path_and_query,
+            &host,
+            &serialized,
+            &msg.recipients,
+        )
+        .await
+        {
             Ok(()) => {
                 tracing::info!("email \"{}\" sent to {recipient_summary}", msg.subject);
                 break Ok(());
@@ -288,7 +334,7 @@ pub async fn send_email(cfg: &EmailConfig, msg: &EmailMessage) -> Result<(), Str
                     tokio::time::sleep(RETRY_DELAY).await;
                     attempt += 1;
                 } else {
-                    break Err(format!("email failed after {MAX_ATTEMPTS} attempts: {e}"));
+                    break Err(format!("{e} (tried {MAX_ATTEMPTS} times)"));
                 }
             }
         }
@@ -419,6 +465,7 @@ async fn try_send(
     path_and_query: &str,
     host: &str,
     serialized: &str,
+    recipients: &EmailRecipients,
 ) -> Result<(), SendError> {
     // RFC1123 UTC timestamp for the `x-ms-date` header, e.g.
     // "Mon, 02 Jan 2006 15:04:05 GMT".
@@ -448,8 +495,15 @@ async fn try_send(
     if status.is_success() {
         return Ok(());
     }
+    // Azure's correlation id, which its support asks for.
+    let request_id = resp
+        .headers()
+        .get("ms-cv")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
     let detail = resp.text().await.unwrap_or_default();
-    let message = format!("email HTTP {status}: {detail}");
+    let message = describe_rejection(status, &request_id, &detail, recipients);
     // Rate-limiting and server errors are transient; anything else (bad request,
     // auth, unknown recipient) will fail identically on a retry.
     if status.as_u16() == 429 || status.is_server_error() {
@@ -457,6 +511,64 @@ async fn try_send(
     } else {
         Err(SendError::Permanent(message))
     }
+}
+
+/// Turn Azure's error response into a sentence an administrator can act on.
+fn describe_rejection(
+    status: reqwest::StatusCode,
+    request_id: &str,
+    detail: &str,
+    recipients: &EmailRecipients,
+) -> String {
+    let parsed: serde_json::Value = serde_json::from_str(detail).unwrap_or_default();
+    let code = parsed["error"]["code"].as_str().unwrap_or_default();
+    let request = if request_id.is_empty() {
+        String::new()
+    } else {
+        format!(" Azure request ID: {request_id}")
+    };
+
+    if code == "InvalidEmailAddress" {
+        let recipients = match recipients {
+            EmailRecipients::To(recipient) => std::slice::from_ref(recipient),
+            EmailRecipients::Bcc(recipients) => recipients.as_slice(),
+        };
+        let quoted =
+            |recipient: &EmailRecipient| format!("\"{}\"", show_hidden(&recipient.address));
+        let invalid: Vec<String> = recipients
+            .iter()
+            .filter(|recipient| !is_valid(&recipient.address))
+            .map(quoted)
+            .collect();
+        return match (invalid.as_slice(), recipients) {
+            ([], [only]) => format!(
+                "Not sent: Azure rejected {} as an invalid email address.{request}",
+                quoted(only)
+            ),
+            ([], _) => format!(
+                "Not sent: Azure rejected an address in this group of {} but did not say which one.{request}",
+                recipients.len()
+            ),
+            ([address], _) => format!("Not sent: {address} is not a valid email address."),
+            _ => format!(
+                "Not sent: these are not valid email addresses: {}.",
+                invalid.join(", ")
+            ),
+        };
+    }
+
+    let message = match parsed["error"]["message"].as_str().map(str::trim) {
+        Some(message) if !message.is_empty() => message.to_string(),
+        _ if detail.trim().is_empty() => "No reason was given.".to_string(),
+        // Not Azure's usual shape, so show the start of whatever came back.
+        _ => detail.trim().chars().take(300).collect(),
+    };
+    let code = if code.is_empty() {
+        String::new()
+    } else {
+        format!(", {code}")
+    };
+    format!("Not sent: Azure answered \"{message}\" (HTTP {status}{code}).{request}")
 }
 
 /// The `host` component (authority) of an endpoint URL, used both in the

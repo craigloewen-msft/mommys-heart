@@ -13,11 +13,11 @@ use crate::server_fns::legal_memos::{
     MemoFiledDocument, MemoReview, MemoVersionEntry, ReviewCheck, VersionEvent,
 };
 
-const FILING_CHECKS: u32 = 3;
-const FILING_CHECK_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
-const SIDE_HEAD: &str =
+pub(crate) const FILING_CHECKS: u32 = 3;
+pub(crate) const FILING_CHECK_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+pub(crate) const SIDE_HEAD: &str =
     "-mx-5 flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 px-5 pb-3";
-const SIDE_H2: &str = "font-serif text-[18px] font-semibold text-slate-200";
+pub(crate) const SIDE_H2: &str = "font-serif text-[18px] font-semibold text-slate-200";
 
 #[derive(Clone, Copy)]
 pub(super) struct Filed {
@@ -132,11 +132,16 @@ pub(super) fn LockedCard(memo: LegalMemo, filed: Filed, on_changed: Callback<()>
                 if filed.loading.get() {
                     return view! { <p class=format!("{HINT} mt-3")>"Checking SharePoint\u{2026}"</p> }.into_any();
                 }
-                if filed.document.with(Option::is_some) {
+                if let Some(doc) = filed.document.get() {
+                    let folder = doc
+                        .relative_path
+                        .rsplit_once('/')
+                        .map(|(folder, _)| folder.split('/').collect::<Vec<_>>().join(" / "))
+                        .unwrap_or_default();
                     return view! {
                         <p class="mt-3 flex items-center gap-2 text-[13.5px]">
                             <span class="text-ok-700">{icon(Icon::Check, "h-4 w-4 flex-none")}</span>
-                            "Saved to SharePoint: Intake / Legal Memo"
+                            {format!("Saved to SharePoint: {folder}")}
                         </p>
                     }
                     .into_any();

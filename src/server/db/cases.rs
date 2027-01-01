@@ -751,7 +751,11 @@ pub async fn get(
         owner_id: row.owner_id,
         notes,
         documents_ready: documents.is_ready(),
-        documents_web_url: documents.web_url,
+        documents_web_url: if has_volunteer_access {
+            documents.web_url
+        } else {
+            String::new()
+        },
         properties,
         message_count: 0,
         capabilities: capabilities::get_single_case(user, id).await?,
@@ -983,7 +987,9 @@ pub async fn set_status_with_reason(
     )
     .await?;
     if status == CaseStatus::Declined {
-        super::closing_notes::delete_draft_on_decline(&mut tx, case_id, actor).await?;
+        super::closing_notes::delete_draft_in(&mut tx, case_id, actor, "the case was declined")
+            .await?;
+        super::case_closing::discard_pending_referrals_in(&mut tx, case_id, actor).await?;
     }
     tx.commit().await
 }

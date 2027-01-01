@@ -6,11 +6,16 @@
 //! Axum state handle to thread a pool through).
 
 pub mod admin_requests;
+pub mod ai_case;
+pub mod ai_inputs;
+pub mod ai_usage;
 pub mod audit;
 pub mod bulk_properties;
 pub mod capabilities;
+pub mod case_closing;
 pub mod case_contacts;
 pub mod case_documents;
+pub mod case_intakes;
 pub mod case_note_documents;
 pub mod case_notes;
 pub mod case_plan;
@@ -21,6 +26,7 @@ pub mod cases;
 pub mod channel_notifications;
 pub mod channels;
 pub mod client_agreements;
+pub mod client_uploads;
 pub mod clients;
 pub mod closing_notes;
 pub mod contact_directory;

@@ -8,9 +8,9 @@ use crate::components::admin_case_team::CaseAccessDenied;
 use crate::components::admin_cases::{short_date, CaseRequestReview};
 use crate::components::case_number::CaseNumber;
 use crate::components::case_overview::CaseOverview;
+use crate::components::service_agreement::ServiceAgreementSigned;
 use crate::components::case_questionnaires::{intake_status, CaseIntakeTaskSummary};
 use crate::components::case_tabs::{CaseTab, CaseTabBar};
-use crate::components::case_team_card::CaseTeamCard;
 use crate::components::change_log::ChangeLog;
 use crate::components::closing_notes::ClosingTab;
 use crate::components::design::{icon, Icon, VolunteersOnlyBadge, BTN, BTN_PRIMARY, BTN_SM, CARD};
@@ -19,7 +19,10 @@ use crate::components::layout::Layout;
 use crate::components::legal_memos::LegalTab;
 use crate::components::loading::Loading;
 use crate::components::profile_link::ProfileLink;
-use crate::helpers::format::{access_label, encode_query, human_size};
+use crate::helpers::format::{
+    access_label, encode_query, human_size, is_long_answer, reflow_pasted_text,
+};
+use crate::components::client_uploads::ClientUploads;
 use crate::helpers::new_case_folders::STRATEGY_NOTES;
 use crate::helpers::sections;
 use crate::helpers::visibility::Visibility;
@@ -157,17 +160,17 @@ async fn upload_document_file(
     file_ref: NodeRef<leptos::html::Input>,
     case_id: &str,
     path: &str,
-) -> Result<bool, String> {
+) -> Result<Option<(String, String)>, String> {
     use crate::server_fns::documents::upload_case_document;
     use leptos::server_fn::codec::MultipartData;
 
     const MAX_BYTES: f64 = 25.0 * 1024.0 * 1024.0;
 
     let Some(input) = file_ref.get_untracked() else {
-        return Ok(false);
+        return Ok(None);
     };
     let Some(file) = input.files().and_then(|f| f.get(0)) else {
-        return Ok(false);
+        return Ok(None);
     };
 
     if file.size() > MAX_BYTES {
@@ -185,7 +188,7 @@ async fn upload_document_file(
 
     upload_case_document(MultipartData::from(form))
         .await
-        .map(|_name| true)
+        .map(|stored| Some((filename, stored)))
         .map_err(crate::server_fns::err_text)
 }
 
@@ -1434,7 +1437,12 @@ pub fn CaseDetail(
                     props
                         .into_iter()
                         .map(|p| {
-                            let value = p.value.clone();
+                            // A long answer (pasted notes, a summary) reads as a
+                            // paragraph under its name, with its own line breaks
+                            // kept. Beside the name it would squeeze the name into
+                            // a one-letter column and right-align every line.
+                            let long = is_long_answer(&p.value);
+                            let value = reflow_pasted_text(&p.value);
                             // A long property name is free text, so it must be
                             // able to wrap mid-token; otherwise it sets the row's
                             // intrinsic width and stretches the whole page.
@@ -1447,14 +1455,22 @@ pub fn CaseDetail(
                                     .into_any()
                             } else {
                                 view! {
-                                    <span class="min-w-0 wrap-anywhere text-slate-200 sm:text-right">
+                                    <span class=if long {
+                                        "min-w-0 wrap-anywhere whitespace-pre-wrap text-slate-200"
+                                    } else {
+                                        "min-w-0 wrap-anywhere whitespace-pre-wrap text-slate-200 sm:max-w-[60%] sm:text-right"
+                                    }>
                                         {value}
                                     </span>
                                 }
                                     .into_any()
                             };
                             view! {
-                                <div class="flex flex-col gap-1 border-b border-slate-800 py-1.5 text-sm sm:flex-row sm:items-baseline sm:justify-between sm:gap-4">
+                                <div class=if long {
+                                    "flex flex-col gap-1 border-b border-slate-800 py-1.5 text-sm"
+                                } else {
+                                    "flex flex-col gap-1 border-b border-slate-800 py-1.5 text-sm sm:flex-row sm:items-baseline sm:justify-between sm:gap-4"
+                                }>
                                     <span class="min-w-0 wrap-anywhere text-slate-400 sm:flex-1">{p.key}</span>
                                     {shown}
                                 </div>
@@ -1569,6 +1585,7 @@ pub fn CaseDetail(
     let listing = RwSignal::new(None::<CaseDocumentListing>);
     let docs_loading = RwSignal::new(true);
     let docs_error = RwSignal::new(String::new());
+    let docs_notice = RwSignal::new(String::new());
     let docs_reload = RwSignal::new(0u32);
     // Which entry has its delete confirmation showing, by path.
     let pending_delete = RwSignal::new(None::<String>);
@@ -1584,7 +1601,7 @@ pub fn CaseDetail(
             let path = open_folder.get();
             docs_reload.track();
             reload.track();
-            if !can_view_evidence {
+            if is_client || !can_view_evidence {
                 return;
             }
             let case_id = case_id.clone();
@@ -1638,12 +1655,18 @@ pub fn CaseDetail(
         let path = open_folder.get_untracked();
         upload_busy.set(true);
         docs_error.set(String::new());
+        docs_notice.set(String::new());
         spawn_local(async move {
             #[cfg(feature = "hydrate")]
             {
                 match upload_document_file(docs_file_ref, &case_id, &path).await {
-                    Ok(true) => refresh_documents(),
-                    Ok(false) => docs_error.set("Choose a file first.".to_string()),
+                    Ok(Some((chosen, stored))) => {
+                        if stored != chosen {
+                            docs_notice.set(format!("Saved as \"{stored}\"."));
+                        }
+                        refresh_documents();
+                    }
+                    Ok(None) => docs_error.set("Choose a file first.".to_string()),
                     Err(e) => docs_error.set(e),
                 }
             }
@@ -1681,8 +1704,61 @@ pub fn CaseDetail(
         });
     };
 
+    let link_open = RwSignal::new(false);
+    let link_choices = RwSignal::new(Vec::<String>::new());
+    let link_name = RwSignal::new(String::new());
+    let link_busy = RwSignal::new(false);
+    let link_choices_loading = RwSignal::new(false);
+    let link_error = RwSignal::new(String::new());
+
+    let open_link = move |_| {
+        link_open.set(true);
+        link_error.set(String::new());
+        link_choices_loading.set(true);
+        spawn_local(async move {
+            match documents::case_folder_choices().await {
+                Ok(names) => {
+                    let _ = link_choices.try_set(names);
+                }
+                Err(e) => {
+                    let _ = link_error.try_set(err_text(e));
+                }
+            }
+            let _ = link_choices_loading.try_set(false);
+        });
+    };
+
+    let link_folder = move |_| {
+        if link_busy.get_untracked() {
+            return;
+        }
+        let name = link_name.get_untracked().trim().to_string();
+        if name.is_empty() {
+            link_error.set("Choose a folder to link.".to_string());
+            return;
+        }
+        let case_id = case_sv.get_value();
+        link_busy.set(true);
+        link_error.set(String::new());
+        spawn_local(async move {
+            match documents::link_case_documents_folder(case_id, name).await {
+                Ok(()) => {
+                    let _ = link_open.try_set(false);
+                    let _ = link_name.try_set(String::new());
+                    let _ = open_folder.try_set(String::new());
+                    refresh_documents();
+                }
+                Err(e) => {
+                    let _ = link_error.try_set(err_text(e));
+                    refresh_documents();
+                }
+            }
+            let _ = link_busy.try_set(false);
+        });
+    };
+
     // One row: a folder you can open, or a file you can download.
-    let document_row = move |entry: CaseDocument, can_delete: bool, restricted: bool| {
+    let document_row = move |entry: CaseDocument, can_delete: bool| {
         let path = entry.path.clone();
         let confirm_path = StoredValue::new(path.clone());
         let confirming = move || {
@@ -1691,7 +1767,7 @@ pub fn CaseDetail(
 
         // The standing folders are part of every case's filing scheme, so they
         // have no delete control; the server refuses it too.
-        let is_standing_folder = entry.is_folder && !path.contains('/');
+        let is_standing_folder = entry.protected || (entry.is_folder && !path.contains('/'));
         let delete_btn = if can_delete && !is_standing_folder {
             let path = path.clone();
             view! {
@@ -1786,7 +1862,7 @@ pub fn CaseDetail(
                             class="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
                         >
                             <span class="text-base transition-transform group-hover:scale-110">
-                                {if restricted { "\u{1f512}" } else { "\u{1f4c1}" }}
+                                "\u{1f4c1}"
                             </span>
                             <span class="block min-w-0 truncate text-sm font-medium text-slate-200 transition-colors group-hover:text-primary-300">
                                 {entry.name.clone()}
@@ -1841,11 +1917,7 @@ pub fn CaseDetail(
             return ().into_any();
         }
 
-        let blurb = if is_client {
-            "The documents your case team has shared with you."
-        } else {
-            "Everything filed on this case, in its SharePoint folder. A file's folder decides who can see it."
-        };
+        let blurb = "Everything filed on this case, in its SharePoint folder. Clients can't see these folders.";
 
         let body = move || {
             if docs_loading.get() && listing.get().is_none() {
@@ -1940,28 +2012,11 @@ pub fn CaseDetail(
 
             let is_empty = found.entries.is_empty();
             let can_delete = found.can_delete;
-            // At the top level each standing folder names its own audience; below
-            // it the whole subtree shares the one the breadcrumb came from.
-            let at_top = found.path.is_empty();
-            let here_restricted = found.visibility.is_some_and(|v| v.is_restricted());
             let rows = found
                 .entries
                 .clone()
                 .into_iter()
-                .map(move |entry| {
-                    let restricted = if at_top {
-                        crate::helpers::new_case_folders::NEW_CASE_FOLDERS
-                            .iter()
-                            .find(|spec| spec.name.eq_ignore_ascii_case(&entry.name))
-                            .map(|spec| spec.visibility.is_restricted())
-                            // A folder made directly in SharePoint names no
-                            // audience, and the server treats it as staff-only.
-                            .unwrap_or(true)
-                    } else {
-                        here_restricted
-                    };
-                    document_row(entry, can_delete, restricted)
-                })
+                .map(move |entry| document_row(entry, can_delete))
                 .collect_view();
 
             let empty_note = if is_empty {
@@ -1969,6 +2024,24 @@ pub fn CaseDetail(
             } else {
                 ().into_any()
             };
+
+            let older = (!found.older.is_empty()).then(|| {
+                let older_rows = found
+                    .older
+                    .clone()
+                    .into_iter()
+                    .map(move |entry| document_row(entry, false))
+                    .collect_view();
+                view! {
+                    <div class="mt-4 border-t border-slate-800 pt-4">
+                        <p class="text-sm font-medium text-slate-300">"Older files"</p>
+                        <p class="mt-1 text-xs text-slate-500">
+                            "Folders from the earlier folder layout. Their files stay where they were filed."
+                        </p>
+                        <div class="mt-2 space-y-2">{older_rows}</div>
+                    </div>
+                }
+            });
 
             // Adding to the open folder. At the very top there is nowhere to put
             // a file: the standing folders are the case's filing scheme, and a
@@ -2033,7 +2106,74 @@ pub fn CaseDetail(
                         {open_in_sharepoint}
                     </div>
                     <div class="mt-3 space-y-2">{rows} {empty_note}</div>
+                    {older}
                     {tools}
+                </div>
+            }
+            .into_any()
+        };
+
+        let link_controls = move || {
+            if !(has_operations_admin_permissions && can_upload_evidence) {
+                return ().into_any();
+            }
+            if !link_open.get() {
+                return view! {
+                    <button
+                        on:click=open_link
+                        class="mt-4 text-xs font-medium text-primary-400 hover:text-primary-300"
+                    >
+                        "Link an existing SharePoint folder"
+                    </button>
+                }
+                .into_any();
+            }
+            view! {
+                <div class="mt-4 space-y-2 border-t border-slate-800 pt-4">
+                    <p class="text-xs text-slate-500">
+                        "Use a client folder that already exists in SharePoint. Missing standard folders are added to it, and the case team's access moves to it."
+                    </p>
+                    <div class="flex flex-col gap-2 sm:flex-row">
+                        <input
+                            class=input_class
+                            list="case-folder-choices"
+                            placeholder="Folder name"
+                            prop:value=move || link_name.get()
+                            on:input=move |ev| link_name.set(event_target_value(&ev))
+                        />
+                        <datalist id="case-folder-choices">
+                            {move || {
+                                link_choices
+                                    .get()
+                                    .into_iter()
+                                    .map(|name| view! { <option value=name></option> })
+                                    .collect_view()
+                            }}
+                        </datalist>
+                        <button
+                            on:click=link_folder
+                            prop:disabled=move || link_busy.get()
+                            class="shrink-0 rounded-lg border border-primary-500/40 px-3 py-2 text-sm font-medium text-primary-300 hover:bg-primary-500/10 disabled:opacity-60"
+                        >
+                            {move || if link_busy.get() { "Linking\u{2026}" } else { "Link folder" }}
+                        </button>
+                        <button
+                            on:click=move |_| {
+                                link_open.set(false);
+                                link_error.set(String::new());
+                            }
+                            prop:disabled=move || link_busy.get()
+                            class="shrink-0 rounded-lg px-3 py-2 text-sm font-medium text-slate-400 hover:text-slate-200 disabled:opacity-60"
+                        >
+                            "Cancel"
+                        </button>
+                    </div>
+                    <Show when=move || link_choices_loading.get()>
+                        <p class="text-xs text-slate-500">"Loading folders\u{2026}"</p>
+                    </Show>
+                    <Show when=move || !link_error.get().is_empty()>
+                        <p class="text-xs text-rose-300" role="alert">{move || link_error.get()}</p>
+                    </Show>
                 </div>
             }
             .into_any()
@@ -2047,6 +2187,10 @@ pub fn CaseDetail(
                 </div>
                 <div class=panel>
                     {body}
+                    {link_controls}
+                    <Show when=move || !docs_notice.get().is_empty()>
+                        <p class="mt-3 text-sm text-slate-400" role="status">{move || docs_notice.get()}</p>
+                    </Show>
                     <Show when=move || !docs_error.get().is_empty()>
                         <p class="mt-3 text-sm text-rose-400">{move || docs_error.get()}</p>
                     </Show>
@@ -2269,7 +2413,7 @@ pub fn CaseDetail(
                 .map(|p| p.value.clone());
             return view! {
                 <section>
-                    <div class="flex flex-wrap items-end justify-between gap-x-6 gap-y-4">
+                    <div class="flex flex-col items-start gap-4">
                         <div class="min-w-0">
                             <p class="flex flex-wrap items-center gap-2">
                                 {status_pill(status)}
@@ -2605,7 +2749,7 @@ pub fn CaseDetail(
 
     let sections = if is_client {
         view! {
-            {documents_panel}
+            {can_upload_evidence.then(|| view! { <ClientUploads case_id=case_sv.get_value() /> })}
             {case_information}
             // Notes: clients retain only legacy shared notes.
             <div class=panel>
@@ -2686,17 +2830,15 @@ pub fn CaseDetail(
                     show_intake=state.is_volunteer_or_admin() && can_read_case_material
                     show_case_info=can_read_case_material
                     show_people=has_information_management_access
-                    show_team=state.is_volunteer_or_admin() && !can_read_case_material
+                    show_team=state.is_volunteer_or_admin()
                     can_edit_people=can_edit && has_information_management_access
                     show_plan=state.is_volunteer_or_admin()
+                    show_legal_drafts=state.is_volunteer_or_admin() && can_read_case_material
                     can_edit_plan=can_edit
                     can_note_plan=can_note
+                    accepts_changes=accepts_changes
                     on_open_intake=Callback::new(move |_| select_tab.run(CaseTab::Intake))
                     on_open_notes=Callback::new(move |_| select_tab.run(CaseTab::CaseNotes))
-                    on_open_folder=Callback::new(move |path: String| {
-                        select_tab.run(CaseTab::Intake);
-                        open_folder.set(path);
-                    })
                 />
             }
         };
@@ -2716,7 +2858,12 @@ pub fn CaseDetail(
                     .into_any()
             }
             CaseTab::CareerBuilding => {
-                tab_note("Career building work isn't tracked here yet.").into_any()
+                tab_note(if can_read_case_material {
+                    "Career building work isn't tracked here yet. Its documents are below."
+                } else {
+                    "Career building work isn't tracked here yet."
+                })
+                .into_any()
             }
             CaseTab::ClientCommunications => view! {
                 <p class="px-1 text-sm text-slate-400">
@@ -2751,8 +2898,8 @@ pub fn CaseDetail(
                 <div class=shown_on(&[CaseTab::Overview])>{overview}</div>
                 <div class=shown_on(&[CaseTab::Intake])>
                     {intake_tasks}
-                    {(state.is_volunteer_or_admin() && can_read_case_material).then(|| view! {
-                        <CaseTeamCard case_id=case_sv.get_value() />
+                    {(has_information_management_access && state.is_volunteer_or_admin() && can_read_case_material).then(|| view! {
+                        <ServiceAgreementSigned case_id=case_sv.get_value() />
                     })}
                     {case_information}
                 </div>
@@ -2770,7 +2917,7 @@ pub fn CaseDetail(
                             show_contacts=has_information_management_access
                             can_edit_people=can_edit && has_information_management_access
                             on_open_strategy=Callback::new(move |_| {
-                                open_folder.set(STRATEGY_NOTES.to_string());
+                                open_folder.set(STRATEGY_NOTES.join("/"));
                                 if let Some(panel) = documents_ref.get() {
                                     panel.scroll_into_view();
                                 }

@@ -28,14 +28,14 @@ coded_enum!(AttemptResult {
     WaitingOnOthers => ("waiting_on_others", "Waiting on someone else"),
 });
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TaskAttempt {
     pub result: AttemptResult,
     pub note: String,
     pub recorded_on: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CaseTask {
     pub id: String,
     pub assignee_id: String,
@@ -236,7 +236,7 @@ async fn authorize_task_update(
 /// A date the plan schedules work for must not be in the past. A day of slack,
 /// because the server's clock may run ahead of the user's time zone.
 #[cfg(feature = "ssr")]
-fn reject_past(date: &str, label: &str) -> Result<(), ServerFnError> {
+pub(crate) fn reject_past(date: &str, label: &str) -> Result<(), ServerFnError> {
     let earliest = (chrono::Local::now() - chrono::Duration::days(1))
         .format("%Y-%m-%d")
         .to_string();

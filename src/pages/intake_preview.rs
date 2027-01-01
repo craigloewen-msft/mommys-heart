@@ -205,6 +205,21 @@ fn describe(when: &ShowWhen, labels: &BTreeMap<&str, &str>) -> Option<String> {
                 .collect::<Vec<_>>()
                 .join(", or "),
         ),
+        ShowWhen::All(conditions) => Some(
+            conditions
+                .iter()
+                .filter_map(|condition| describe(condition, labels))
+                .collect::<Vec<_>>()
+                .join(", and "),
+        ),
+        ShowWhen::AnyAnswered(keys) => Some(format!(
+            "any of {} is answered",
+            keys.iter().map(|key| name(key)).collect::<Vec<_>>().join(", ")
+        )),
+        ShowWhen::NoneAnswered(keys) => Some(format!(
+            "none of {} is answered",
+            keys.iter().map(|key| name(key)).collect::<Vec<_>>().join(", ")
+        )),
     }
 }
 
@@ -218,11 +233,13 @@ fn answer_kind(input: &QuestionnaireInput) -> String {
         QuestionnaireInput::Text => "Short text".into(),
         QuestionnaireInput::TextArea => "Long text".into(),
         QuestionnaireInput::Date => "Date".into(),
+        QuestionnaireInput::DateOrUnsure => "Date, or Unsure".into(),
         QuestionnaireInput::Number => "Number".into(),
         QuestionnaireInput::Currency => "Dollar amount".into(),
         QuestionnaireInput::Email => "Email".into(),
         QuestionnaireInput::Phone => "Phone".into(),
         QuestionnaireInput::OrganizationLookup => "Organization (searches the directory)".into(),
         QuestionnaireInput::ContactLookup => "Contact (searches the directory)".into(),
+        QuestionnaireInput::Checkbox(text) => format!("Checkbox: {text}"),
     }
 }
