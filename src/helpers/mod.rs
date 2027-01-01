@@ -13,6 +13,7 @@ pub mod case_questionnaires;
 pub mod client_details;
 pub mod client_safety;
 pub mod dates;
+pub mod email_address;
 pub mod format;
 pub mod new_case_fields;
 pub mod new_case_folders;

@@ -4,11 +4,12 @@ use chrono::{DateTime, Utc};
 use sqlx::{Postgres, Transaction};
 use std::collections::HashSet;
 
+use crate::helpers::email_address::{is_valid, show_hidden};
 use crate::server::db::{ids, pool, property_filters};
 use crate::server::email::InlineImage;
 use crate::server_fns::contact_mail::{
     ContactMailCandidate, ContactMailFailure, ContactMailFilters, ContactMailSelection,
-    ContactMailTask, ContactMailTaskStatus,
+    ContactMailTask, ContactMailTaskStatus, InvalidRecipient,
 };
 use crate::server_fns::contacts::ContactType;
 use crate::server_fns::pagination::Page;
@@ -32,6 +33,8 @@ struct CandidateRow {
     email: String,
     organization: String,
     types: Vec<String>,
+    /// The linked account, which then owns the address.
+    account_id: String,
 }
 
 impl From<CandidateRow> for ContactMailCandidate {
@@ -131,6 +134,7 @@ fn candidate_cte() -> String {
         "WITH eligible AS (
             SELECT c.id, {EFFECTIVE_NAME} AS name, btrim({EFFECTIVE_EMAIL}) AS email,
                    coalesce(o.name, '') AS organization, c.types,
+                   coalesce(u.id, '') AS account_id,
                    row_number() OVER (
                        PARTITION BY lower(btrim({EFFECTIVE_EMAIL}))
                        ORDER BY lower(c.last_name), lower(c.first_name), c.id
@@ -197,7 +201,7 @@ pub async fn candidate_page(
     .await?;
     let rows = sqlx::query_as::<_, CandidateRow>(&format!(
         "{cte}
-         SELECT id, name, email, organization, types FROM eligible
+         SELECT id, name, email, organization, types, account_id FROM eligible
          WHERE email_rank = 1
          ORDER BY lower(name), id LIMIT $7 OFFSET $8"
     ))
@@ -232,7 +236,7 @@ async fn selected_recipients(
     let cte = candidate_cte();
     sqlx::query_as::<_, CandidateRow>(&format!(
         "{cte}
-         SELECT id, name, email, organization, types FROM eligible
+         SELECT id, name, email, organization, types, account_id FROM eligible
          WHERE email_rank = 1
            AND (($7 AND NOT (id = ANY($8::text[])))
                 OR (NOT $7 AND id = ANY($9::text[])))
@@ -251,6 +255,28 @@ async fn selected_recipients(
     .await
 }
 
+fn invalid_among(recipients: &[CandidateRow]) -> Vec<InvalidRecipient> {
+    recipients
+        .iter()
+        .filter(|recipient| !is_valid(&recipient.email))
+        .map(|recipient| InvalidRecipient {
+            contact_id: recipient.id.clone(),
+            name: recipient.name.clone(),
+            email: show_hidden(&recipient.email),
+            account_id: recipient.account_id.clone(),
+        })
+        .collect()
+}
+
+/// Selected contacts whose address is malformed, so the UI can list them all.
+pub async fn invalid_recipients(
+    selection: &ContactMailSelection,
+) -> Result<Vec<InvalidRecipient>, sqlx::Error> {
+    let mut tx = pool().begin().await?;
+    let recipients = selected_recipients(&mut tx, selection).await?;
+    Ok(invalid_among(&recipients))
+}
+
 /// Resolve eligible recipients and commit the immutable start record once.
 pub async fn start_task(
     selection: &ContactMailSelection,
@@ -266,6 +292,18 @@ pub async fn start_task(
         return Err(sqlx::Error::Protocol(
             "Choose at least one eligible contact with an email address.".into(),
         ));
+    }
+    // One malformed address makes Azure refuse its whole batch, so send nothing.
+    let invalid = invalid_among(&recipients);
+    if !invalid.is_empty() {
+        let list = invalid
+            .iter()
+            .map(|entry| format!("{} ({})", entry.name, entry.email))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(sqlx::Error::Protocol(format!(
+            "Nothing was sent. Correct these email addresses or leave the contacts out: {list}"
+        )));
     }
     if !selection.all_matching && recipients.len() != selection.contact_ids.len() {
         return Err(sqlx::Error::Protocol(

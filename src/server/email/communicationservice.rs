@@ -16,6 +16,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, Notify};
 
+use crate::helpers::email_address::{is_valid, show_hidden};
 use crate::server::config::{Brand, EmailConfig};
 use crate::server::email::templates::{self, RenderedEmail};
 
@@ -309,7 +310,16 @@ pub async fn send_email(cfg: &EmailConfig, msg: &EmailMessage) -> Result<(), Str
     // because the `x-ms-date` header (and thus the signature) must be current.
     let mut attempt = 1;
     let result = loop {
-        match try_send(cfg, &url, &path_and_query, &host, &serialized).await {
+        match try_send(
+            cfg,
+            &url,
+            &path_and_query,
+            &host,
+            &serialized,
+            &msg.recipients,
+        )
+        .await
+        {
             Ok(()) => {
                 tracing::info!("email \"{}\" sent to {recipient_summary}", msg.subject);
                 break Ok(());
@@ -324,7 +334,7 @@ pub async fn send_email(cfg: &EmailConfig, msg: &EmailMessage) -> Result<(), Str
                     tokio::time::sleep(RETRY_DELAY).await;
                     attempt += 1;
                 } else {
-                    break Err(format!("email failed after {MAX_ATTEMPTS} attempts: {e}"));
+                    break Err(format!("{e} (tried {MAX_ATTEMPTS} times)"));
                 }
             }
         }
@@ -455,6 +465,7 @@ async fn try_send(
     path_and_query: &str,
     host: &str,
     serialized: &str,
+    recipients: &EmailRecipients,
 ) -> Result<(), SendError> {
     // RFC1123 UTC timestamp for the `x-ms-date` header, e.g.
     // "Mon, 02 Jan 2006 15:04:05 GMT".
@@ -484,8 +495,15 @@ async fn try_send(
     if status.is_success() {
         return Ok(());
     }
+    // Azure's correlation id, which its support asks for.
+    let request_id = resp
+        .headers()
+        .get("ms-cv")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
     let detail = resp.text().await.unwrap_or_default();
-    let message = format!("email HTTP {status}: {detail}");
+    let message = describe_rejection(status, &request_id, &detail, recipients);
     // Rate-limiting and server errors are transient; anything else (bad request,
     // auth, unknown recipient) will fail identically on a retry.
     if status.as_u16() == 429 || status.is_server_error() {
@@ -493,6 +511,64 @@ async fn try_send(
     } else {
         Err(SendError::Permanent(message))
     }
+}
+
+/// Turn Azure's error response into a sentence an administrator can act on.
+fn describe_rejection(
+    status: reqwest::StatusCode,
+    request_id: &str,
+    detail: &str,
+    recipients: &EmailRecipients,
+) -> String {
+    let parsed: serde_json::Value = serde_json::from_str(detail).unwrap_or_default();
+    let code = parsed["error"]["code"].as_str().unwrap_or_default();
+    let request = if request_id.is_empty() {
+        String::new()
+    } else {
+        format!(" Azure request ID: {request_id}")
+    };
+
+    if code == "InvalidEmailAddress" {
+        let recipients = match recipients {
+            EmailRecipients::To(recipient) => std::slice::from_ref(recipient),
+            EmailRecipients::Bcc(recipients) => recipients.as_slice(),
+        };
+        let quoted =
+            |recipient: &EmailRecipient| format!("\"{}\"", show_hidden(&recipient.address));
+        let invalid: Vec<String> = recipients
+            .iter()
+            .filter(|recipient| !is_valid(&recipient.address))
+            .map(quoted)
+            .collect();
+        return match (invalid.as_slice(), recipients) {
+            ([], [only]) => format!(
+                "Not sent: Azure rejected {} as an invalid email address.{request}",
+                quoted(only)
+            ),
+            ([], _) => format!(
+                "Not sent: Azure rejected an address in this group of {} but did not say which one.{request}",
+                recipients.len()
+            ),
+            ([address], _) => format!("Not sent: {address} is not a valid email address."),
+            _ => format!(
+                "Not sent: these are not valid email addresses: {}.",
+                invalid.join(", ")
+            ),
+        };
+    }
+
+    let message = match parsed["error"]["message"].as_str().map(str::trim) {
+        Some(message) if !message.is_empty() => message.to_string(),
+        _ if detail.trim().is_empty() => "No reason was given.".to_string(),
+        // Not Azure's usual shape, so show the start of whatever came back.
+        _ => detail.trim().chars().take(300).collect(),
+    };
+    let code = if code.is_empty() {
+        String::new()
+    } else {
+        format!(", {code}")
+    };
+    format!("Not sent: Azure answered \"{message}\" (HTTP {status}{code}).{request}")
 }
 
 /// The `host` component (authority) of an endpoint URL, used both in the
